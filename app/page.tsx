@@ -167,8 +167,8 @@ export default function Home() {
     {
       role: "assistant",
       content:
-        "Gemini will answer when GEMINI_API_KEY is configured. If Gemini is unavailable, I will clearly switch to local rule-based market analysis.",
-      mode: "GEMINI · LOCAL FALLBACK READY",
+        "OpenRouter will answer when OPENROUTER_API_KEY is configured. If OpenRouter is unavailable, I will clearly switch to local rule-based market analysis.",
+      mode: "OPENROUTER · LOCAL FALLBACK READY",
     },
   ]);
 
@@ -434,7 +434,7 @@ export default function Home() {
     let active = true;
     setNewsBrief("");
     setNewsBriefUpdated("");
-    setNewsBriefStatus("Gemini or local fallback");
+    setNewsBriefStatus("OpenRouter or local fallback");
 
     async function analyzeNews() {
       try {
@@ -453,7 +453,7 @@ export default function Home() {
         if (!active) return;
         setNewsBrief(data.brief);
         setNewsBriefStatus(
-          `${data.mode || "Unknown mode"}${data.model ? ` · ${data.model}` : ""}${data.fallbackReason ? " · Gemini unavailable" : ""}`
+          `${data.mode || "Unknown mode"}${data.model ? ` · ${data.model}` : ""}${data.fallbackReason ? " · OpenRouter unavailable" : ""}`
         );
         setNewsBriefUpdated(new Date().toLocaleTimeString());
       } catch (error) {
@@ -647,7 +647,7 @@ export default function Home() {
           ["Trading lab", "trading-lab", "◉"],
           ["Paper analytics", "analytics", "▥"],
           ["News", "news", "▤"],
-          ["Gemini Copilot", "advisor", "✳"],
+          ["OpenRouter Copilot", "advisor", "✳"],
           ["Trade journal", "journal", "▧"],
           ["Watchlist", "watchlist", "◎"],
         ].map(([label, target, symbol]) => (
@@ -1052,7 +1052,7 @@ export default function Home() {
         <section id="advisor" className="panel advisor-panel">
           <div className="advisor-header">
             <div>
-              <div className="eyebrow">GEMINI CHAT · LOCAL FALLBACK · LIVE DASHBOARD CONTEXT</div>
+              <div className="eyebrow">OPENROUTER CHAT · LOCAL FALLBACK · LIVE DASHBOARD CONTEXT</div>
               <h3>Talk to your market advisor</h3>
               <p className="muted">
                 Ask: &quot;What are you seeing?&quot;, &quot;What confirms the
@@ -1111,7 +1111,7 @@ export default function Home() {
             ))}
 
             {sending && (
-              <div className="typing">Gemini or local rules are processing the latest context…</div>
+              <div className="typing">OpenRouter or local rules are processing the latest context…</div>
             )}
           </div>
 
@@ -1134,7 +1134,7 @@ export default function Home() {
           </form>
 
           <div className="chat-foot">
-            Gemini is used when configured. If it is unavailable, the response
+            OpenRouter is used when configured. If it is unavailable, the response
             is labeled as a local fallback. Market analysis is educational and
             never sends a real trade order.
           </div>

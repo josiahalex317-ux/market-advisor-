@@ -1,12 +1,6 @@
 {
-  "name": "market-advisor-ai",
   "version": "1.0.0",
   "private": true,
-  "scripts": {
-    "dev": "next dev --hostname 0.0.0.0",
-    "build": "next build",
-    "start": "next start --hostname 0.0.0.0"
-  },
   "dependencies": {
     "lightweight-charts": "^5.4.0",
     "lucide-react": "^1.97.0",
@@ -15,9 +9,23 @@
     "react-dom": "^19.3.1",
     "recharts": "^3.11.3"
   },
+  "scripts": {
+    "dev": "next dev --hostname 0.0.0.0",
+    "build": "next build",
+    "start": "next start --hostname 0.0.0.0",
+    "test:market-data": "node --test app/lib/market-data.test.mjs",
+    "test:local-intelligence": "node --test app/lib/local-intelligence.test.mjs",
+    "test:openrouter": "node --test app/lib/openrouter.test.mjs",
+    "test:position-measurement": "node --test app/lib/position-measurement.test.mjs",
+    "test:paper-account": "node --test app/lib/paper-account.test.mjs",
+    "test:paper-signals": "node --test app/lib/paper-signals.test.mjs",
+    "test:paper-bot": "node --test app/lib/paper-signals.test.mjs app/lib/paper-bot-origin.test.mjs app/lib/paper-bot-auth.test.mjs",
+    "worker:alpaca-paper": "node scripts/alpaca-paper-worker.mjs"
+  },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.4",
     "typescript": "^7.1.2"
-  }
+  },
+  "name": "market-advisor-ai"
 }
