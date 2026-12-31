@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Mic, MicOff, Volume2, VolumeX } from "lucide-react";
+import { Mic, MicOff, Play, Volume2, VolumeX } from "lucide-react";
 
 type RecognitionResult = {
   isFinal: boolean;
@@ -40,24 +40,55 @@ type Props = {
   onSend: (question: string) => Promise<string | null>;
 };
 
+function splitSpeechText(text: string) {
+  const sentences = text.match(/[^.!?]+[.!?]+|[^.!?]+$/g) ?? [text];
+  const chunks: string[] = [];
+
+  for (const sentence of sentences) {
+    let chunk = "";
+    for (const word of sentence.trim().split(/\s+/)) {
+      const next = chunk ? `${chunk} ${word}` : word;
+      if (next.length > 220 && chunk) {
+        chunks.push(chunk);
+        chunk = word;
+      } else {
+        chunk = next;
+      }
+    }
+    if (chunk) chunks.push(chunk);
+  }
+
+  return chunks;
+}
+
 export default function AdvisorVoiceControl({ disabled, onSend }: Props) {
   const [listening, setListening] = useState(false);
   const [speakingEnabled, setSpeakingEnabled] = useState(true);
+  const [lastReply, setLastReply] = useState("");
   const [voiceStatus, setVoiceStatus] = useState("Tap the mic to talk to your advisor.");
   const recognitionRef = useRef<Recognition | null>(null);
   const transcriptRef = useRef("");
   const recognitionErrorRef = useRef(false);
+  const silenceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sentRecognitionRef = useRef(false);
   const onSendRef = useRef(onSend);
   const speakingEnabledRef = useRef(speakingEnabled);
+  const speechSessionRef = useRef(0);
 
   useEffect(() => {
     onSendRef.current = onSend;
     speakingEnabledRef.current = speakingEnabled;
   }, [onSend, speakingEnabled]);
 
+  function cancelSpeech() {
+    speechSessionRef.current += 1;
+    window.speechSynthesis?.cancel();
+  }
+
   useEffect(() => () => {
     recognitionRef.current?.abort();
-    window.speechSynthesis?.cancel();
+    if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+    cancelSpeech();
   }, []);
 
   function speakReply(reply: string) {
@@ -69,12 +100,26 @@ export default function AdvisorVoiceControl({ disabled, onSend }: Props) {
       setVoiceStatus("Spoken replies aren't supported in this browser.");
       return;
     }
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(reply);
-    utterance.onend = () => setVoiceStatus("Reply finished. Tap the mic to continue.");
-    utterance.onerror = () => setVoiceStatus("Reply is ready in the advisor chat.");
+    cancelSpeech();
+    const speechSession = speechSessionRef.current;
     setVoiceStatus("Speaking reply…");
-    window.speechSynthesis.speak(utterance);
+    const chunks = splitSpeechText(reply);
+    chunks.forEach((chunk, index) => {
+      const utterance = new SpeechSynthesisUtterance(chunk);
+      utterance.lang = navigator.language || "en-US";
+      utterance.rate = 0.98;
+      utterance.onend = () => {
+        if (speechSession === speechSessionRef.current && index === chunks.length - 1) {
+          setVoiceStatus("Reply finished. Tap the mic to continue.");
+        }
+      };
+      utterance.onerror = () => {
+        if (speechSession === speechSessionRef.current) {
+          setVoiceStatus("Reply is ready in the advisor chat.");
+        }
+      };
+      window.speechSynthesis.speak(utterance);
+    });
   }
 
   function toggleListening() {
@@ -96,21 +141,27 @@ export default function AdvisorVoiceControl({ disabled, onSend }: Props) {
       return;
     }
 
+    cancelSpeech();
     const recognition = new RecognitionApi();
     recognition.lang = navigator.language || "en-US";
     recognition.interimResults = true;
-    recognition.continuous = false;
+    recognition.continuous = true;
     recognitionErrorRef.current = false;
+    sentRecognitionRef.current = false;
     transcriptRef.current = "";
     recognition.onresult = (event) => {
-      let completedText = transcriptRef.current;
-      for (let index = event.resultIndex; index < event.results.length; index += 1) {
+      const recognizedParts: string[] = [];
+      for (let index = 0; index < event.results.length; index += 1) {
         const result = event.results[index];
-        if (result?.isFinal && result[0]?.transcript) {
-          completedText = `${completedText} ${result[0].transcript}`.trim();
-        }
+        const transcript = result?.[0]?.transcript?.trim();
+        if (transcript) recognizedParts.push(transcript);
       }
-      transcriptRef.current = completedText;
+      transcriptRef.current = recognizedParts.join(" ").trim();
+      if (!transcriptRef.current) return;
+
+      setVoiceStatus("Listening. Take your time; I’ll wait for a pause.");
+      if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = setTimeout(() => recognition.stop(), 2400);
     };
     recognition.onerror = (event) => {
       recognitionErrorRef.current = true;
@@ -125,6 +176,11 @@ export default function AdvisorVoiceControl({ disabled, onSend }: Props) {
     };
     recognition.onend = () => {
       setListening(false);
+      if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+      recognitionRef.current = null;
+      if (sentRecognitionRef.current) return;
+      sentRecognitionRef.current = true;
       const question = transcriptRef.current.trim();
       transcriptRef.current = "";
       if (!question) {
@@ -142,6 +198,7 @@ export default function AdvisorVoiceControl({ disabled, onSend }: Props) {
             setVoiceStatus("The advisor couldn't respond. Try again in a moment.");
             return;
           }
+          setLastReply(reply);
           setVoiceStatus("Advisor replied.");
           speakReply(reply);
         })
@@ -154,7 +211,7 @@ export default function AdvisorVoiceControl({ disabled, onSend }: Props) {
     try {
       recognition.start();
       setListening(true);
-      setVoiceStatus("Listening. Tap Stop when you're done.");
+      setVoiceStatus("Listening. Speak naturally; tap Stop when you’re done.");
     } catch {
       recognitionRef.current = null;
       setListening(false);
@@ -167,13 +224,26 @@ export default function AdvisorVoiceControl({ disabled, onSend }: Props) {
       <button
         type="button"
         className={`advisor-voice-button${listening ? " listening" : ""}`}
-        onClick={toggleListening}
+        onClick={() => {
+          if (listening) setVoiceStatus("Finishing your question…");
+          toggleListening();
+        }}
         disabled={disabled && !listening}
         aria-pressed={listening}
         title={listening ? "Stop listening" : "Talk to your market advisor"}
       >
         {listening ? <MicOff size={15} aria-hidden="true" /> : <Mic size={15} aria-hidden="true" />}
         {listening ? "Stop" : "Talk"}
+      </button>
+      <button
+        type="button"
+        className="advisor-voice-volume"
+        onClick={() => speakReply(lastReply)}
+        disabled={!lastReply || !speakingEnabled}
+        aria-label="Replay the advisor’s last reply"
+        title="Replay the advisor’s last reply"
+      >
+        <Play size={15} aria-hidden="true" />
       </button>
       <button
         type="button"
@@ -194,6 +264,7 @@ export default function AdvisorVoiceControl({ disabled, onSend }: Props) {
         .advisor-voice-button,.advisor-voice-volume { display:inline-flex; align-items:center; justify-content:center; gap:5px; border:1px solid #2b4359; border-radius:7px; background:#122133; color:#d5e4f3; min-height:34px; padding:7px 9px; font-size:10px; font-weight:700; }
         .advisor-voice-button.listening { border-color:#4ac6a0; background:#153b37; color:#8bf0d1; }
         .advisor-voice-button:disabled { opacity:.55; cursor:not-allowed; }
+        .advisor-voice-volume:disabled { opacity:.4; cursor:not-allowed; }
         .advisor-voice-status { max-width:190px; color:#a0b2c8; font-size:9px; line-height:1.35; }
         @media(max-width:650px) {
           .advisor-voice-status { max-width:118px; }

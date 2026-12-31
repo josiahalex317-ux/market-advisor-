@@ -592,7 +592,10 @@ export default function Home() {
     setTradeEmotion("");
   }
 
-  async function sendMessage(questionOverride?: string): Promise<string | null> {
+  async function sendMessage(
+    questionOverride?: string,
+    voiceMode = false
+  ): Promise<string | null> {
     const question = (questionOverride ?? draft).trim();
 
     if (!question || sending) return null;
@@ -646,9 +649,11 @@ export default function Home() {
         headers: {
           "Content-Type": "application/json",
         },
+        signal: AbortSignal.timeout(25_000),
         body: JSON.stringify({
           messages: nextMessages,
           marketContext,
+          voiceMode,
         }),
       });
 
@@ -676,7 +681,9 @@ export default function Home() {
         ...nextMessages,
         {
           role: "assistant",
-          content: "I couldn't reach the advisor just now. Please try again.",
+          content: error instanceof Error && error.name === "TimeoutError"
+            ? "That took longer than expected, and I lost the connection. Please try me again."
+            : "I couldn't reach the advisor just now. Please try again.",
         },
       ]);
       return null;
@@ -838,7 +845,7 @@ export default function Home() {
               onTimeframeChange={setTimeframe}
               setups={setups}
               onMarketUpdate={handleMarketUpdate}
-              onVoiceMessage={sendMessage}
+              onVoiceMessage={(question) => sendMessage(question, true)}
               voiceBusy={sending}
               paperSummary={paperSummary}
               keyLevels={scanData?.analysis?.keyLevels}
