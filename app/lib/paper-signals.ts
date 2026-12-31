@@ -121,9 +121,9 @@ export function buildPaperSignals(
   const signals: PaperSignal[] = [];
 
   if (
-    currentEma20 !== null &&
-    previousEma20 !== null &&
-    currentEma50 !== null
+    currentEma20 != null &&
+    previousEma20 != null &&
+    currentEma50 != null
   ) {
     if (
       currentEma20 > currentEma50 &&
