@@ -107,7 +107,7 @@ export default function LiveMarketCoach({
   }
 
   return (
-    <section className="live-coach panel" aria-live="polite">
+    <section id="coach" className="live-coach panel" aria-live="polite">
       <div className="coach-heading">
         <div>
           <div className="eyebrow">MARKET ADVISOR — LIVE COACH</div>
@@ -137,9 +137,49 @@ export default function LiveMarketCoach({
             Next reference: {price(analysis?.nextKeyLevel)} · RSI 14:{" "}
             {analysis?.indicators.rsi14 == null ? "—" : analysis.indicators.rsi14.toFixed(1)} · ATR 14:{" "}
             {price(analysis?.indicators.atr14)}
+            {" "}· Volume / 20: {analysis?.indicators.volumeRatio20 == null
+              ? "unavailable"
+              : `${analysis.indicators.volumeRatio20.toFixed(2)}× average`}
           </span>
         </div>
       </div>
+
+      {analysis?.marketStructure && (
+        <div className="structure-summary" aria-label="Confirmed market structure">
+          <div>
+            <small>SWING STRUCTURE · 50-CANDLE RANGE</small>
+            <strong>{analysis.marketStructure.swingPattern}</strong>
+            <span>Highs {analysis.marketStructure.highSequence} · lows {analysis.marketStructure.lowSequence}</span>
+          </div>
+          <div>
+            <small>VALUE LOCATION</small>
+            <strong>{analysis.marketStructure.valueZone.toUpperCase()}</strong>
+            <span>
+              External range {price(analysis.marketStructure.externalLiquidityLow)} –{" "}
+              {price(analysis.marketStructure.externalLiquidityHigh)} · EQ {price(analysis.marketStructure.equilibrium)}
+            </span>
+          </div>
+          <div>
+            <small>LIQUIDITY REFERENCES</small>
+            <strong>
+              External H/L {price(analysis.marketStructure.externalLiquidityHigh)} / {price(analysis.marketStructure.externalLiquidityLow)}
+            </strong>
+            <span>
+              Internal H/L {price(analysis.marketStructure.internalLiquidityHigh)} / {price(analysis.marketStructure.internalLiquidityLow)}
+            </span>
+          </div>
+          <div>
+            <small>EQUAL SWINGS · TOLERANCE {price(analysis.marketStructure.equalLevelTolerance)}</small>
+            <strong>EQH {price(analysis.marketStructure.equalHigh)}</strong>
+            <span>EQL {price(analysis.marketStructure.equalLow)}</span>
+          </div>
+          <small className="structure-asof">
+            Confirmed {timeframe} candle: {analysis.marketStructure.asOf == null
+              ? "time unavailable"
+              : new Date(analysis.marketStructure.asOf * 1000).toISOString()} UTC · equal-level tolerance uses 0.1 ATR or 0.05% of price, whichever is larger.
+          </small>
+        </div>
+      )}
 
       <div className="coach-scenarios">
         <div className="scenario-long">
@@ -156,6 +196,40 @@ export default function LiveMarketCoach({
           <span>{analysis?.invalidation ?? "No invalidation level available."}</span>
         </div>
       </div>
+
+      {analysis?.setupQuality.length ? (
+        <section className="coach-quality" aria-label="Setup quality evidence">
+          <div className="quality-heading">
+            <strong>SETUP QUALITY · EVIDENCE, NOT A TRADE SIGNAL</strong>
+            <span>Missing mandatory checks always keep the decision at WAIT.</span>
+          </div>
+          <div className="quality-setups">
+            {analysis.setupQuality.map((setup) => (
+              <article className="quality-setup" key={setup.direction}>
+                <div className="quality-summary">
+                  <strong className={setup.direction === "LONG" ? "quality-long" : "quality-short"}>
+                    {setup.direction} · {setup.score}/100
+                  </strong>
+                  <span className={setup.decision === "WAIT" ? "quality-wait" : setup.decision === "DISCARD" ? "quality-discard" : "quality-review"}>
+                    {setup.decision}
+                  </span>
+                </div>
+                <ul>
+                  {setup.components.map((component) => (
+                    <li key={component.key} className={component.passed ? "quality-passed" : "quality-missing"}>
+                      <span>{component.passed ? "Confirmed" : "Missing"}</span>
+                      <div>
+                        <strong>{component.label} · {component.points} pts</strong>
+                        <small>{component.explanation}</small>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </article>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       <div className="coach-levels">
         {supportResistance.map(([label, value]) => (
@@ -215,10 +289,38 @@ export default function LiveMarketCoach({
         .coach-brief small,.coach-scenarios small,.coach-levels small { color:#7f91aa; font-size:9px; font-weight:800; letter-spacing:.55px; }
         .coach-brief strong { color:#e3edf8; font-size:11px; line-height:1.55; }
         .coach-brief span,.coach-scenarios span { color:#aab9cc; font-size:10px; line-height:1.6; }
+        .structure-summary { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; margin-top:10px; }
+        .structure-summary > div { display:grid; align-content:start; gap:4px; min-width:0; padding:9px; border:1px solid #26394d; border-radius:7px; background:#0d1724; }
+        .structure-summary > div > small { color:#7f91aa; font-size:8px; font-weight:800; letter-spacing:.35px; }
+        .structure-summary strong { color:#dce8f7; font-size:10px; overflow-wrap:anywhere; }
+        .structure-summary span { color:#91a4bd; font-size:9px; line-height:1.45; overflow-wrap:anywhere; }
+        .structure-asof { grid-column:1/-1; color:#71849e; font-size:8px; line-height:1.5; }
         .coach-scenarios { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin-top:10px; }
         .scenario-long { border-left:3px solid #35c99a !important; }
         .scenario-short { border-left:3px solid #ef6b78 !important; }
         .scenario-wait { border-left:3px solid #e6b85c !important; }
+        .coach-quality { margin-top:12px; border-top:1px solid #26394d; padding-top:12px; }
+        .quality-heading { display:flex; justify-content:space-between; align-items:baseline; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
+        .quality-heading strong { color:#91a4bd; font-size:9px; letter-spacing:.6px; }
+        .quality-heading > span { color:#71849e; font-size:9px; }
+        .quality-setups { display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:10px; }
+        .quality-setup { min-width:0; border:1px solid #26394d; border-radius:7px; background:#0d1724; padding:10px; }
+        .quality-summary { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:7px; }
+        .quality-summary > strong { font-size:11px; }
+        .quality-long { color:#35c99a; }
+        .quality-short { color:#ef6b78; }
+        .quality-summary > span { font-size:9px; font-weight:800; }
+        .quality-wait { color:#e6b85c; }
+        .quality-discard { color:#ef6b78; }
+        .quality-review { color:#78e5d8; }
+        .quality-setup ul { display:grid; gap:6px; list-style:none; margin:0; padding:0; }
+        .quality-setup li { display:grid; grid-template-columns:62px minmax(0,1fr); align-items:start; gap:7px; border-top:1px solid #1e2e41; padding-top:6px; }
+        .quality-setup li > span { font-size:8px; font-weight:800; text-transform:uppercase; }
+        .quality-passed > span { color:#35c99a; }
+        .quality-missing > span { color:#e6b85c; }
+        .quality-setup li > div { display:grid; gap:2px; min-width:0; }
+        .quality-setup li strong { color:#d5dfeb; font-size:9px; }
+        .quality-setup li small { color:#8194ac; font-size:9px; line-height:1.45; }
         .coach-levels { display:flex; flex-wrap:wrap; gap:7px; margin:10px 0; }
         .coach-levels > span { display:grid; gap:3px; border:1px solid #26394d; border-radius:6px; padding:7px 9px; background:#0d1724; }
         .coach-levels strong { color:#dce8f7; font-size:10px; }
@@ -229,7 +331,7 @@ export default function LiveMarketCoach({
         .coach-timeframes span { border:1px solid #26394d; border-radius:5px; padding:5px 7px; color:#aab9cc; font-size:9px; }
         .coach-timeframes .timeframe-unavailable { color:#edbd79; }
         .coach-provider-note { display:block; margin-top:9px; color:#71849e; font-size:9px; line-height:1.6; }
-        @media(max-width:760px) { .coach-brief,.coach-scenarios { grid-template-columns:1fr; } }
+        @media(max-width:760px) { .coach-brief,.coach-scenarios { grid-template-columns:1fr; } .structure-summary { grid-template-columns:1fr 1fr; } }
       `}</style>
     </section>
   );

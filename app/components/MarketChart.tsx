@@ -25,7 +25,6 @@ import type { PaperChartSummary } from "../lib/paper-account";
 import type { PaperSignalStrategy } from "../lib/paper-signals";
 import type { LocalAnalysis } from "../lib/local-intelligence";
 import PositionMeasurement, { type PositionPlan } from "./PositionMeasurement";
-import type { StrategyId } from "./TradingLab";
 
 const STRATEGY_LABELS: Record<PaperSignalStrategy, string> = {
   "ema-pullback": "EMA pullback",
@@ -50,6 +49,7 @@ type Setup = {
   liquidityLevel?: number;
   structureLevel?: number;
   invalidation?: number;
+  fvgTime?: number | null;
   fvg?: { low: number; high: number } | null;
   entryZone?: { low: number; high: number } | null;
   stopLoss?: number | null;
@@ -81,6 +81,13 @@ type IndicatorVisibility = {
   atr: boolean;
 };
 
+type ChartOverlayVisibility = {
+  fvg: boolean;
+  structure: boolean;
+  liquidity: boolean;
+  keyLevels: boolean;
+};
+
 export type MarketSnapshot = {
   market: string;
   price: number;
@@ -100,9 +107,9 @@ type Props = {
   onTimeframeChange: (timeframe: MarketTimeframeSeconds) => void;
   setups: Setup[];
   onMarketUpdate: (snapshot: MarketSnapshot) => void;
-  activeStrategies: StrategyId[];
   paperSummary: PaperChartSummary | null;
   keyLevels?: LocalAnalysis["keyLevels"];
+  coachAnalysis?: LocalAnalysis;
 };
 
 type HistoricalDataQuality = {
@@ -282,9 +289,9 @@ export default function MarketChart({
   onTimeframeChange,
   setups,
   onMarketUpdate,
-  activeStrategies,
   paperSummary,
   keyLevels = EMPTY_KEY_LEVELS,
+  coachAnalysis,
 }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const sectionRef = useRef<HTMLElement>(null);
@@ -312,8 +319,15 @@ export default function MarketChart({
     rsi: true,
     atr: true,
   });
+  const [chartOverlays, setChartOverlays] = useState<ChartOverlayVisibility>({
+    fvg: true,
+    structure: true,
+    liquidity: true,
+    keyLevels: true,
+  });
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showFullscreenDetails, setShowFullscreenDetails] = useState(false);
+  const [showFullscreenCoach, setShowFullscreenCoach] = useState(false);
   const [status, setStatus] = useState("Loading candles");
   const [lastPrice, setLastPrice] = useState<number | null>(null);
   const [lastUpdated, setLastUpdated] = useState("");
@@ -330,9 +344,10 @@ export default function MarketChart({
   });
   const positionPlansRef = useRef(positionPlans);
   const setupsRef = useRef(setups);
-  const activeStrategiesRef = useRef(activeStrategies);
+  const chartOverlaysRef = useRef(chartOverlays);
   const paperSummaryRef = useRef(paperSummary);
   const keyLevelsRef = useRef(keyLevels);
+  const coachAnalysisRef = useRef(coachAnalysis);
   const refreshOverlaysRef = useRef<(() => void) | null>(null);
   const marketUpdateRef = useRef(onMarketUpdate);
   const drawingStorageKey = `ma-chart-drawings:${market}:${timeframe}`;
@@ -390,10 +405,16 @@ export default function MarketChart({
   }, [indicators]);
 
   useEffect(() => {
+    chartOverlaysRef.current = chartOverlays;
+    refreshOverlaysRef.current?.();
+  }, [chartOverlays]);
+
+  useEffect(() => {
     const handleFullscreenChange = () => {
       const fullscreen = document.fullscreenElement === sectionRef.current;
       setIsFullscreen(fullscreen);
       setShowFullscreenDetails(false);
+      setShowFullscreenCoach(false);
       setDrawingRevision((revision) => revision + 1);
     };
     document.addEventListener("fullscreenchange", handleFullscreenChange);
@@ -411,11 +432,6 @@ export default function MarketChart({
   }, [setups]);
 
   useEffect(() => {
-    activeStrategiesRef.current = activeStrategies;
-    refreshOverlaysRef.current?.();
-  }, [activeStrategies]);
-
-  useEffect(() => {
     paperSummaryRef.current = paperSummary;
     refreshOverlaysRef.current?.();
   }, [paperSummary]);
@@ -424,6 +440,11 @@ export default function MarketChart({
     keyLevelsRef.current = keyLevels;
     refreshOverlaysRef.current?.();
   }, [keyLevels]);
+
+  useEffect(() => {
+    coachAnalysisRef.current = coachAnalysis;
+    refreshOverlaysRef.current?.();
+  }, [coachAnalysis]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -517,10 +538,7 @@ export default function MarketChart({
     setVisibleChartLevels([]);
 
     function refreshOverlays() {
-      const selectedStrategies = activeStrategiesRef.current;
-      const showAllOverlays = selectedStrategies.length === 0;
-      const showLiquidity =
-        showAllOverlays || selectedStrategies.includes("liquidity-retest");
+      const visibleOverlays = chartOverlaysRef.current;
       const visibleIndicators = indicatorsRef.current;
       ema20Series.applyOptions({ visible: visibleIndicators.ema20 });
       ema50Series.applyOptions({ visible: visibleIndicators.ema50 });
@@ -529,14 +547,10 @@ export default function MarketChart({
       const allSetups = setupsRef.current;
       const localKeyLevels = keyLevelsRef.current;
       const editablePlans = positionPlansRef.current;
-      const currentSetups = (showLiquidity ? allSetups : []).filter((setup) =>
-        !["WATCHING", "INVALIDATED", "SETUP STALE", "INVALID PLAN", "TARGET REACHED · REASSESS"]
-          .includes(setup.stage)
-      );
-      const markers = currentSetups.flatMap(setup => {
+      const markers = allSetups.flatMap(setup => {
         const result = [];
 
-        if (setup.sweepTime) result.push({
+        if (visibleOverlays.liquidity && setup.sweepTime != null) result.push({
           time: setup.sweepTime as UTCTimestamp,
           position: setup.direction === "LONG" ? "belowBar" as const : "aboveBar" as const,
           color: "#e6b85c",
@@ -544,7 +558,7 @@ export default function MarketChart({
           text: `${setup.direction} SWEEP`,
         });
 
-        if (setup.bosTime) result.push({
+        if (visibleOverlays.structure && setup.bosTime != null) result.push({
           time: setup.bosTime as UTCTimestamp,
           position: setup.direction === "LONG" ? "belowBar" as const : "aboveBar" as const,
           color: "#5da9e9",
@@ -552,7 +566,7 @@ export default function MarketChart({
           text: setup.bosType ?? "BOS",
         });
 
-        if (setup.retestTime) result.push({
+        if (visibleOverlays.fvg && setup.retestTime != null) result.push({
           time: setup.retestTime as UTCTimestamp,
           position: setup.direction === "LONG" ? "belowBar" as const : "aboveBar" as const,
           color: "#35c99a",
@@ -563,6 +577,27 @@ export default function MarketChart({
         return result;
       }).filter(marker => candles.some(c => c.time === marker.time))
         .sort((a, b) => Number(a.time) - Number(b.time));
+
+      if (visibleOverlays.structure) {
+        const swingPoints = coachAnalysisRef.current?.marketStructure.swingPoints ?? [];
+        for (const point of swingPoints) {
+          if (!candles.some((candle) => candle.time === point.time)) continue;
+          markers.push({
+            time: point.time as UTCTimestamp,
+            position: point.label === "HH" || point.label === "LH" || point.label === "EQH"
+              ? "aboveBar" as const
+              : "belowBar" as const,
+            color: point.label === "HH" || point.label === "HL"
+              ? "#35c99a"
+              : point.label === "LH" || point.label === "LL"
+              ? "#ef6b78"
+              : "#e6b85c",
+            shape: "circle" as const,
+            text: point.label,
+          });
+        }
+        markers.sort((left, right) => Number(left.time) - Number(right.time));
+      }
 
       seriesMarkers.setMarkers(markers);
 
@@ -577,9 +612,9 @@ export default function MarketChart({
         annotations.push(annotation);
       };
 
-      for (const setup of currentSetups) {
+      for (const setup of allSetups) {
         const direction = setup.direction === "LONG" ? "LONG" : "SHORT";
-        if (setup.fvg) {
+        if (visibleOverlays.fvg && setup.fvg) {
           addAnnotation({
             id: `${direction}-fvg-low`,
             label: `${direction} FVG low`,
@@ -599,7 +634,7 @@ export default function MarketChart({
             lineStyle: 2,
           });
         }
-        if (setup.liquidityLevel !== undefined) {
+        if (visibleOverlays.liquidity && setup.liquidityLevel !== undefined) {
           addAnnotation({
             id: `${direction}-liquidity`,
             label: `${direction} liquidity`,
@@ -610,7 +645,7 @@ export default function MarketChart({
             lineStyle: 3,
           });
         }
-        if (setup.structureLevel !== undefined) {
+        if (visibleOverlays.structure && setup.structureLevel !== undefined) {
           addAnnotation({
             id: `${direction}-structure`,
             label: `${direction} ${setup.bosType ?? "BOS"} close`,
@@ -620,6 +655,28 @@ export default function MarketChart({
             lineWidth: 1,
             lineStyle: 3,
           });
+        }
+        if (visibleOverlays.keyLevels) {
+          const directionColor = direction === "LONG" ? "#35c99a" : "#ef6b78";
+          const planLevels = [
+            ["ENTRY LOW", setup.entryZone?.low, directionColor, 1, 2],
+            ["ENTRY HIGH", setup.entryZone?.high, directionColor, 1, 2],
+            ["STOP LOSS", setup.stopLoss, "#ef6b78", 2, 0],
+            ["TARGET 1", setup.target1, "#78e5d8", 1, 3],
+            ["TARGET 2", setup.target2, "#78e5d8", 1, 2],
+          ] as const;
+          for (const [label, price, color, lineWidth, lineStyle] of planLevels) {
+            if (price == null) continue;
+            addAnnotation({
+              id: `${direction}-${label.toLowerCase().replaceAll(" ", "-")}`,
+              label: `${direction} ${label}`,
+              plotTitle: `${direction === "LONG" ? "L" : "S"} ${label}`,
+              price,
+              color,
+              lineWidth,
+              lineStyle,
+            });
+          }
         }
       }
 
@@ -648,23 +705,25 @@ export default function MarketChart({
         }
       }
 
-      const currentPrice = candles.at(-1)?.close;
-      const referenceLevels = localKeyLevels
-        .filter((level) => level.kind !== "setup" &&
-          Number.isFinite(level.price) && level.price > 0);
-      const nearestLevels = currentPrice === undefined
-        ? referenceLevels.slice(0, 4)
-        : [
-            ...referenceLevels
-              .filter((level) => level.price < currentPrice)
-              .sort((left, right) => right.price - left.price)
-              .slice(0, 2),
-            ...referenceLevels
-              .filter((level) => level.price >= currentPrice)
-              .sort((left, right) => left.price - right.price)
-              .slice(0, 2),
-          ];
-      for (const level of nearestLevels) {
+      const referenceLevels = localKeyLevels.filter((level) => {
+        if (level.kind === "setup" || !Number.isFinite(level.price) || level.price <= 0) {
+          return false;
+        }
+        const isLiquidity = /external|internal|equal highs|equal lows/i.test(level.label);
+        return isLiquidity ? visibleOverlays.liquidity : visibleOverlays.keyLevels;
+      });
+      for (const level of referenceLevels) {
+        const color = /support/i.test(level.label)
+          ? "#35c99a"
+          : /resistance/i.test(level.label)
+          ? "#ef6b78"
+          : /internal/i.test(level.label)
+          ? "#5da9e9"
+          : /equilibrium/i.test(level.label)
+          ? "#b18be8"
+          : /equal|external/i.test(level.label)
+          ? "#e6b85c"
+          : "#91a4bd";
         addAnnotation({
           id: `reference-${level.label}`,
           label: level.label,
@@ -672,11 +731,7 @@ export default function MarketChart({
             .replace("Previous day", "Prev day")
             .replace("Current day", "Today"),
           price: level.price,
-          color: level.kind === "support"
-            ? "#35c99a"
-            : level.kind === "resistance"
-            ? "#ef6b78"
-            : "#71849e",
+          color,
           lineWidth: 1,
           lineStyle: 2,
         });
@@ -726,7 +781,7 @@ export default function MarketChart({
           color: annotation.color,
           lineWidth: annotation.lineWidth,
           lineStyle: annotation.lineStyle,
-          axisLabelVisible: false,
+          axisLabelVisible: true,
           title: annotation.plotTitle,
         })
       );
@@ -1158,6 +1213,13 @@ export default function MarketChart({
     }));
   }
 
+  function toggleChartOverlay(overlay: keyof ChartOverlayVisibility) {
+    setChartOverlays((current) => ({
+      ...current,
+      [overlay]: !current[overlay],
+    }));
+  }
+
   const trend = emaReadings.length === 3 &&
       emaReadings.every((value): value is number => value !== null)
     ? emaReadings[0] > emaReadings[1] && emaReadings[1] > emaReadings[2]
@@ -1287,6 +1349,75 @@ export default function MarketChart({
       </g>,
     ];
   });
+  const setupFvgRegions = chartOverlays.fvg
+    ? setups.flatMap((setup) => {
+        const chart = chartRef.current;
+        const series = candleSeriesRef.current;
+        if (
+          !chart ||
+          !series ||
+          !setup.fvg ||
+          setup.fvgTime == null
+        ) {
+          return [];
+        }
+
+        const formationX = chart.timeScale().timeToCoordinate(setup.fvgTime as UTCTimestamp);
+        const highY = series.priceToCoordinate(setup.fvg.high);
+        const lowY = series.priceToCoordinate(setup.fvg.low);
+        if (highY === null || lowY === null || plotSize.width <= 0) {
+          return [];
+        }
+
+        const x = formationX === null ? 0 : Math.max(0, formationX);
+        if (plotSize.width <= x) return [];
+        const y = Math.min(highY, lowY);
+        const width = Math.max(1, plotSize.width - x);
+        const height = Math.max(1, Math.abs(lowY - highY));
+        const side = setup.direction === "LONG" ? "long" : "short";
+        const label = formationX === null
+          ? `${setup.direction} FVG · FORMATION OFFSCREEN`
+          : `${setup.direction} FVG · ${formatChartValue(setup.fvg.low)}–${formatChartValue(setup.fvg.high)}`;
+        return [
+          <g key={`${setup.direction}-automatic-fvg`} className={`automatic-fvg ${side}`}>
+            <title>{label}</title>
+            <rect x={x} y={y} width={width} height={height} rx="2" />
+            <text x={x + 5} y={Math.max(11, y + 11)}>{label}</text>
+          </g>,
+        ];
+      })
+    : [];
+  const marketValueZones = (() => {
+    const structure = coachAnalysis?.marketStructure;
+    const series = candleSeriesRef.current;
+    if (
+      !chartOverlays.keyLevels ||
+      !structure ||
+      !series ||
+      structure.externalLiquidityHigh === null ||
+      structure.externalLiquidityLow === null ||
+      structure.equilibrium === null
+    ) {
+      return null;
+    }
+    const highY = series.priceToCoordinate(structure.externalLiquidityHigh);
+    const lowY = series.priceToCoordinate(structure.externalLiquidityLow);
+    const equilibriumY = series.priceToCoordinate(structure.equilibrium);
+    if (highY === null || lowY === null || equilibriumY === null) return null;
+
+    const premiumY = Math.min(highY, equilibriumY);
+    const premiumHeight = Math.abs(equilibriumY - highY);
+    const discountY = Math.min(equilibriumY, lowY);
+    const discountHeight = Math.abs(lowY - equilibriumY);
+    return (
+      <g className="market-value-zones">
+        <rect x="0" y={premiumY} width={plotSize.width} height={premiumHeight} className="premium-zone" />
+        <rect x="0" y={discountY} width={plotSize.width} height={discountHeight} className="discount-zone" />
+        <text x="8" y={Math.max(12, premiumY + 12)}>PREMIUM · 50 CLOSED CANDLES</text>
+        <text x="8" y={Math.max(12, discountY + discountHeight - 5)}>DISCOUNT · 50 CLOSED CANDLES</text>
+      </g>
+    );
+  })();
   const pendingCoordinates = pendingPoint
     ? drawingCoordinates({ id: "pending", type: "horizontal", points: [pendingPoint] })
     : null;
@@ -1297,7 +1428,7 @@ export default function MarketChart({
       className={`market-chart${isFullscreen && !showFullscreenDetails ? " chart-focus-mode" : ""}`}
     >
       <div className="market-chart-toolbar">
-        <div>
+        <div className="market-chart-info">
           <div className="market-chart-label">LIVE MARKET CHART · {market}</div>
           <div className="market-chart-price">
             {lastPrice === null ? "—" : `$${lastPrice.toLocaleString("en-US", { maximumFractionDigits: 6 })}`}
@@ -1327,11 +1458,54 @@ export default function MarketChart({
               onClick={() => setShowFullscreenDetails((visible) => !visible)}
               aria-pressed={showFullscreenDetails}
             >
-              {showFullscreenDetails ? "Hide top panels" : "Show top panels"}
+              {showFullscreenDetails ? "Chart only" : "Show controls"}
+            </button>
+          )}
+          {isFullscreen && !showFullscreenDetails && (
+            <button
+              type="button"
+              className={`chart-action ${showFullscreenCoach ? "active-tool" : ""}`}
+              onClick={() => setShowFullscreenCoach((visible) => !visible)}
+              aria-expanded={showFullscreenCoach}
+            >
+              {showFullscreenCoach ? "Hide coach" : "Coach"}
             </button>
           )}
         </div>
       </div>
+
+      {isFullscreen && !showFullscreenDetails && showFullscreenCoach && (
+        <aside className="fullscreen-coach" aria-label="Compact live market coach" aria-live="polite">
+          <div className="fullscreen-coach-heading">
+            <strong>LIVE COACH · {market}</strong>
+            <span>{coachAnalysis?.direction ?? "Waiting for data"}</span>
+          </div>
+          <div className="fullscreen-coach-section">
+            <small>WHAT JUST HAPPENED</small>
+            <p>{coachAnalysis?.whatHappened ?? "No confirmed scanner analysis is available."}</p>
+          </div>
+          <div className="fullscreen-coach-section">
+            <small>WHAT TO WAIT FOR</small>
+            <p>{coachAnalysis?.whatToWaitFor ?? "Wait for confirmed candle data."}</p>
+          </div>
+          {coachAnalysis?.setupQuality.map((setup) => {
+            const missing = setup.components
+              .filter((component) => component.mandatory && !component.passed)
+              .map((component) => component.label);
+            return (
+              <div className="fullscreen-coach-setup" key={setup.direction}>
+                <strong>{setup.direction} · {setup.score}/100 · {setup.decision}</strong>
+                <span>{missing.length ? `Missing: ${missing.join(", ")}` : "Mandatory checks confirmed; review manually."}</span>
+              </div>
+            );
+          })}
+          <small className="fullscreen-coach-foot">
+            Confirmed {coachAnalysis?.latestClosedTime == null
+              ? "candle time unavailable"
+              : new Date(coachAnalysis.latestClosedTime * 1000).toISOString()}
+          </small>
+        </aside>
+      )}
 
       <div className="market-chart-timeframes">
         {MARKET_TIMEFRAMES.map(item => (
@@ -1405,6 +1579,25 @@ export default function MarketChart({
             className={`chart-action ${indicators[indicator] ? "active-tool" : ""}`}
             onClick={() => toggleIndicator(indicator)}
             aria-pressed={indicators[indicator]}
+          >
+            {label}
+          </button>
+        ))}
+        <span className="tool-separator" />
+        <span className="tool-group-label">COACH OVERLAYS</span>
+        {([
+          ["fvg", "FVG"],
+          ["structure", "BOS / CHoCH + swings"],
+          ["liquidity", "Liquidity"],
+          ["keyLevels", "Key levels"],
+        ] as const).map(([overlay, label]) => (
+          <button
+            key={overlay}
+            type="button"
+            className={`chart-action ${chartOverlays[overlay] ? "active-tool" : ""}`}
+            onClick={() => toggleChartOverlay(overlay)}
+            aria-pressed={chartOverlays[overlay]}
+            title={`${chartOverlays[overlay] ? "Hide" : "Show"} ${label} on the chart`}
           >
             {label}
           </button>
@@ -1502,6 +1695,8 @@ export default function MarketChart({
           data-revision={drawingRevision}
           aria-hidden="true"
         >
+          {marketValueZones}
+          {setupFvgRegions}
           {setupMeasurementRegions}
           {drawingElements}
           {pendingCoordinates && (
@@ -1530,6 +1725,8 @@ export default function MarketChart({
       <div className="market-chart-intelligence">
         {indicators.rsi && <div><small title="Relative Strength Index: recent momentum from 0 to 100">RSI 14 · MOMENTUM</small><strong>{rsi === null ? "—" : rsi.toFixed(1)}</strong></div>}
         {indicators.atr && <div><small title="Average True Range: average price movement per candle">ATR 14 · CANDLE RANGE</small><strong>{atr === null ? "—" : formatChartValue(atr)}</strong></div>}
+        <div><small>RELATIVE VOLUME · {MARKET_TIMEFRAMES.find((item) => item.seconds === timeframe)?.label ?? "SELECTED"} / 20</small><strong>{coachAnalysis?.indicators.volumeRatio20 == null ? "Unavailable" : `${coachAnalysis.indicators.volumeRatio20.toFixed(2)}× average`}</strong></div>
+        <div><small>HIGHER-TIMEFRAME BIAS</small><strong>{coachAnalysis?.multiTimeframe.higherTimeframeDirection ?? "Unavailable"}</strong></div>
         <div><small>EMA TREND</small><strong>{trend}</strong></div>
       </div>
 
@@ -1542,8 +1739,9 @@ export default function MarketChart({
 
       <style jsx>{`
         .market-chart { width: 100%; min-width: 0; }
-        .market-chart:fullscreen { box-sizing:border-box; width:100vw; height:100vh; padding:16px; overflow:auto; background:#0d1724; display:flex; flex-direction:column; }
+        .market-chart:fullscreen { position:relative; box-sizing:border-box; width:100vw; height:100dvh; min-height:100dvh; padding:16px; overflow:hidden; background:#0d1724; display:flex; flex-direction:column; }
         .market-chart-toolbar { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; }
+        .market-chart-info { min-width:0; }
         .market-chart-actions { display:flex; align-items:flex-end; gap:8px; flex-wrap:wrap; }
         .market-chart-label { color:#7e91ad; font-size:10px; letter-spacing:1.5px; font-weight:800; }
         .market-chart-price { color:#edf3ff; font-size:25px; font-weight:750; margin-top:7px; }
@@ -1556,6 +1754,15 @@ export default function MarketChart({
         .market-chart-plot { position:relative; width:100%; height:390px; min-height:320px; }
         .market-chart-canvas { width:100%; height:100%; }
         .market-chart-drawings { position:absolute; inset:0; width:100%; height:100%; overflow:hidden; pointer-events:none; }
+        .automatic-fvg rect { stroke-width:1; }
+        .automatic-fvg rect { stroke-width:2; }
+        .automatic-fvg.long rect { fill:rgba(53,201,154,.24); stroke:rgba(53,201,154,.96); }
+        .automatic-fvg.short rect { fill:rgba(239,107,120,.24); stroke:rgba(239,107,120,.96); }
+        .automatic-fvg text { fill:#ffffff; font-size:10px; font-weight:900; paint-order:stroke; stroke:#09121f; stroke-width:3px; stroke-linejoin:round; }
+        .market-value-zones { pointer-events:none; }
+        .market-value-zones .premium-zone { fill:rgba(239,107,120,.055); }
+        .market-value-zones .discount-zone { fill:rgba(53,201,154,.055); }
+        .market-value-zones text { fill:#b8c8db; font-size:8px; font-weight:800; letter-spacing:.4px; paint-order:stroke; stroke:#09121f; stroke-width:2px; stroke-linejoin:round; }
         .user-drawing { stroke:#65b5f6; stroke-width:2; stroke-dasharray:6 4; }
         .user-drawing-area { fill:rgba(93,169,233,.12); stroke:#65b5f6; stroke-width:2; stroke-dasharray:6 4; }
         .drawing-label { fill:#dcecff; font-size:9px; font-weight:800; paint-order:stroke; stroke:#09121f; stroke-width:3px; stroke-linejoin:round; }
@@ -1564,9 +1771,29 @@ export default function MarketChart({
         .reward-region { fill:rgba(53,201,154,.16); stroke:rgba(53,201,154,.65); stroke-width:1; }
         .position-region text { fill:#edf3ff; font-size:8px; font-weight:800; paint-order:stroke; stroke:#09121f; stroke-width:2px; stroke-linejoin:round; }
         .pending-drawing-point { fill:#65b5f6; stroke:#e9f4ff; stroke-width:1.5; }
-        .market-chart:fullscreen .market-chart-plot { flex:1 1 auto; height:auto; min-height:0; }
-        .chart-focus-mode .paper-chart-summary,.chart-focus-mode .setup-measurements,.chart-focus-mode .position-planner,.chart-focus-mode .indicator-guide,.chart-focus-mode .market-chart-intelligence { display:none; }
+        .market-chart:fullscreen .market-chart-plot { flex:1 1 0; height:auto; min-height:0; }
+        .market-chart:fullscreen.chart-focus-mode { padding:0; }
+        .chart-focus-mode .market-chart-toolbar { position:absolute; z-index:12; top:10px; left:12px; right:12px; align-items:flex-start; pointer-events:none; }
+        .chart-focus-mode .market-chart-toolbar > * { pointer-events:auto; }
+        .chart-focus-mode .market-chart-info,.chart-focus-mode .market-chart-actions { border:1px solid rgba(51,72,93,.9); border-radius:7px; background:rgba(9,18,31,.88); padding:7px 9px; }
+        .chart-focus-mode .market-chart-price { margin:0; font-size:14px; }
+        .chart-focus-mode .market-chart-label { display:block; font-size:8px; letter-spacing:.5px; }
+        .chart-focus-mode .market-chart-status,.chart-focus-mode .market-chart-select { display:none; }
+        .chart-focus-mode .market-chart-actions { align-items:center; gap:5px; }
+        .chart-focus-mode .paper-chart-summary,.chart-focus-mode .setup-measurements,.chart-focus-mode .position-planner,.chart-focus-mode .indicator-guide,.chart-focus-mode .market-chart-intelligence,.chart-focus-mode .market-chart-timeframes,.chart-focus-mode .chart-tools,.chart-focus-mode .market-chart-line-key,.chart-focus-mode .market-chart-footer { display:none; }
+        .chart-focus-mode .market-chart-plot { flex:1 1 0; width:100%; height:100%; min-height:0; }
         .chart-focus-mode .market-chart-line-key { max-height:44px; margin:4px 0 6px; padding:5px; }
+        .fullscreen-coach { position:absolute; z-index:10; top:62px; right:12px; width:min(340px,calc(100vw - 24px)); max-height:calc(100dvh - 76px); overflow:auto; padding:12px; border:1px solid #33485d; border-radius:8px; background:rgba(9,18,31,.95); box-shadow:0 12px 34px rgba(0,0,0,.32); }
+        .fullscreen-coach-heading { display:flex; justify-content:space-between; align-items:center; gap:8px; padding-bottom:8px; border-bottom:1px solid #26394d; }
+        .fullscreen-coach-heading strong { color:#e6edf7; font-size:10px; }
+        .fullscreen-coach-heading span { color:#78e5d8; font-size:9px; }
+        .fullscreen-coach-section { margin-top:9px; }
+        .fullscreen-coach-section small { color:#7e91ad; font-size:8px; font-weight:800; letter-spacing:.5px; }
+        .fullscreen-coach-section p { color:#c2d0df; font-size:10px; line-height:1.5; margin:4px 0 0; }
+        .fullscreen-coach-setup { display:grid; gap:3px; margin-top:8px; padding-top:7px; border-top:1px solid #26394d; }
+        .fullscreen-coach-setup strong { color:#e6b85c; font-size:9px; }
+        .fullscreen-coach-setup span,.fullscreen-coach-foot { color:#91a4bd; font-size:8px; line-height:1.5; }
+        .fullscreen-coach-foot { display:block; margin-top:8px; }
         .market-chart-legend { display:flex; flex-wrap:wrap; gap:5px; max-width:100%; margin:4px 0; pointer-events:none; }
         .market-chart-legend span { border:1px solid #293d51; border-radius:5px; background:rgba(9,18,31,.88); padding:4px 6px; font-size:9px; white-space:nowrap; }
         .last-price { color:#edf3ff; } .ema20 { color:#e6b85c; } .ema50 { color:#5da9e9; } .ema200 { color:#b18be8; } .volume-legend { color:#91a4bd; } .indicator-summary { color:#b9c9dc; }
@@ -1604,12 +1831,21 @@ export default function MarketChart({
         .measurement-levels { grid-column:1/-1; display:flex; flex-wrap:wrap; gap:6px 12px; color:#d5dfeb; font-size:10px; }
         .measurement-levels small,.setup-measurement > small { flex-basis:100%; color:#91a4bd; font-size:9px; }
         .no-setup { color:#91a4bd; font-size:10px; padding:8px; }
-        .market-chart-intelligence { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin:12px 0; }
+        .market-chart-intelligence { display:grid; grid-template-columns:repeat(auto-fit,minmax(130px,1fr)); gap:8px; margin:12px 0; }
         .market-chart-intelligence div { background:#101c2b; border:1px solid #26394d; border-radius:8px; padding:10px; min-width:0; }
         .market-chart-intelligence small { display:block; color:#7e91ad; font-size:9px; margin-bottom:5px; }
         .market-chart-intelligence strong { color:#e6edf7; font-size:11px; overflow-wrap:anywhere; }
         .market-chart-footer { display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; color:#71849e; font-size:9px; border-top:1px solid #1e2e41; padding-top:10px; }
-        @media(max-width:520px) { .market-chart-intelligence { grid-template-columns:1fr 1fr; } .market-chart:fullscreen { padding:9px; } }
+        @media(max-width:520px) {
+          .market-chart-intelligence { grid-template-columns:1fr 1fr; }
+          .market-chart:fullscreen { padding:9px; }
+          .market-chart:fullscreen.chart-focus-mode { padding:0; }
+          .chart-focus-mode .market-chart-toolbar { top:6px; left:6px; right:6px; gap:5px; }
+          .chart-focus-mode .market-chart-info,.chart-focus-mode .market-chart-actions { padding:6px; }
+          .chart-focus-mode .market-chart-price { font-size:12px; }
+          .chart-focus-mode .chart-action { padding:6px 7px; font-size:9px; }
+          .fullscreen-coach { top:auto; right:8px; bottom:8px; width:min(310px,calc(100vw - 16px)); max-height:42dvh; }
+        }
       `}</style>
     </section>
   );

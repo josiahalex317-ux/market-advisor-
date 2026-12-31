@@ -669,6 +669,26 @@ export default function Home() {
         </div>
       </aside>
 
+      <nav className="mobile-bottom-nav" aria-label="Primary navigation">
+        {[
+          ["Overview", "overview", "◈"],
+          ["Scanner", "scanner", "⌁"],
+          ["Coach", "coach", "✳"],
+          ["Paper bot", "paper-bot", "◉"],
+          ["Journal", "journal", "▧"],
+        ].map(([label, target, symbol]) => (
+          <button
+            key={target}
+            type="button"
+            className={activeView === label ? "active" : ""}
+            onClick={() => navigate(label, target)}
+          >
+            <span aria-hidden="true">{symbol}</span>
+            <small>{label}</small>
+          </button>
+        ))}
+      </nav>
+
       <section className="main-area">
         <header className="topbar">
           <div>
@@ -763,9 +783,9 @@ export default function Home() {
               onTimeframeChange={setTimeframe}
               setups={setups}
               onMarketUpdate={handleMarketUpdate}
-              activeStrategies={activeStrategies}
               paperSummary={paperSummary}
               keyLevels={scanData?.analysis?.keyLevels}
+              coachAnalysis={scanData?.analysis}
             />
 
             <p className="chart-note">
@@ -1487,6 +1507,10 @@ export default function Home() {
           margin: 48px 0 14px 10px;
         }
 
+        .mobile-bottom-nav {
+          display: none;
+        }
+
         .nav-item {
           width: 100%;
           padding: 13px 12px;
@@ -2188,7 +2212,50 @@ export default function Home() {
           }
 
           .main-area {
-            padding: 16px 12px;
+            padding: 16px 12px calc(84px + env(safe-area-inset-bottom));
+          }
+
+          .mobile-bottom-nav {
+            position: fixed;
+            z-index: 90;
+            right: 0;
+            bottom: 0;
+            left: 0;
+            display: grid;
+            grid-template-columns: repeat(5, minmax(0, 1fr));
+            gap: 2px;
+            padding: 7px 8px calc(7px + env(safe-area-inset-bottom));
+            border-top: 1px solid #26394d;
+            background: rgba(9, 18, 31, .96);
+            backdrop-filter: blur(14px);
+          }
+
+          .mobile-bottom-nav button {
+            display: grid;
+            justify-items: center;
+            gap: 3px;
+            min-width: 0;
+            padding: 5px 2px;
+            border: 0;
+            background: transparent;
+            color: #91a4bd;
+          }
+
+          .mobile-bottom-nav button.active {
+            color: #78e5d8;
+          }
+
+          .mobile-bottom-nav button > span {
+            font-size: 15px;
+            line-height: 1;
+          }
+
+          .mobile-bottom-nav small {
+            max-width: 100%;
+            overflow: hidden;
+            font-size: 8px;
+            text-overflow: ellipsis;
+            white-space: nowrap;
           }
 
           .welcome {

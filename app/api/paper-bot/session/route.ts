@@ -9,6 +9,13 @@ import { isSameOriginRequest } from "../../../lib/paper-bot-origin";
 
 export const runtime = "nodejs";
 
+export async function GET() {
+  return NextResponse.json(
+    { passwordConfigured: Boolean(process.env.PAPER_BOT_PANEL_PASSWORD) },
+    { headers: { "Cache-Control": "no-store" } }
+  );
+}
+
 export async function POST(request: NextRequest) {
   if (!isSameOriginRequest(request)) {
     return NextResponse.json({ error: "Invalid request origin." }, { status: 403 });

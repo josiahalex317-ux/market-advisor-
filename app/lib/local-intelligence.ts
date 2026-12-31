@@ -57,10 +57,48 @@ export type CoachSetup = {
   } | null;
 };
 
+export type SetupQualityComponent = {
+  key: string;
+  label: string;
+  points: number;
+  passed: boolean;
+  mandatory: boolean;
+  explanation: string;
+};
+
+export type SetupQuality = {
+  direction: CoachSetup["direction"];
+  score: number;
+  decision: "WAIT" | "REVIEW MANUALLY" | "DISCARD";
+  components: SetupQualityComponent[];
+};
+
+export type MarketStructureSnapshot = {
+  asOf: number | null;
+  swingPattern: string;
+  highSequence: "HH" | "LH" | "EQH" | "Unavailable";
+  lowSequence: "HL" | "LL" | "EQL" | "Unavailable";
+  swingPoints: Array<{
+    time: number;
+    price: number;
+    label: "HH" | "LH" | "EQH" | "HL" | "LL" | "EQL";
+  }>;
+  equalHigh: number | null;
+  equalLow: number | null;
+  internalLiquidityHigh: number | null;
+  internalLiquidityLow: number | null;
+  externalLiquidityHigh: number | null;
+  externalLiquidityLow: number | null;
+  equilibrium: number | null;
+  valueZone: "premium" | "discount" | "equilibrium" | "unavailable";
+  equalLevelTolerance: number | null;
+};
+
 export type LocalAnalysis = {
   mode: "LOCAL RULE-BASED";
   direction: MarketDirection;
   indicators: IndicatorSnapshot;
+  marketStructure: MarketStructureSnapshot;
   multiTimeframe: MultiTimeframeContext;
   latestClosedTime: number | null;
   currentDayHigh: number | null;
@@ -77,6 +115,7 @@ export type LocalAnalysis = {
   shortScenario: string;
   invalidation: string;
   readiness: string;
+  setupQuality: SetupQuality[];
   events: Array<{
     id: string;
     market: string;
@@ -182,6 +221,133 @@ function pivotIndexes(candles: Candle[], side: "high" | "low"): number[] {
   return indexes;
 }
 
+export function analyzeMarketStructure(
+  candles: Candle[],
+  atr14: number | null
+): MarketStructureSnapshot {
+  const rangeCandles = candles.slice(-50);
+  const latest = candles.at(-1);
+  if (rangeCandles.length === 0 || !latest) {
+    return {
+      asOf: null,
+      swingPattern: "Not enough confirmed candles",
+      highSequence: "Unavailable",
+      lowSequence: "Unavailable",
+      swingPoints: [],
+      equalHigh: null,
+      equalLow: null,
+      internalLiquidityHigh: null,
+      internalLiquidityLow: null,
+      externalLiquidityHigh: null,
+      externalLiquidityLow: null,
+      equilibrium: null,
+      valueZone: "unavailable",
+      equalLevelTolerance: null,
+    };
+  }
+
+  const externalLiquidityHigh = Math.max(...rangeCandles.map((candle) => candle.high));
+  const externalLiquidityLow = Math.min(...rangeCandles.map((candle) => candle.low));
+  const equilibrium = (externalLiquidityHigh + externalLiquidityLow) / 2;
+  const equalLevelTolerance = Math.max(
+    atr14 === null ? 0 : atr14 * 0.1,
+    Math.abs(latest.close) * 0.0005
+  );
+  const pivotStart = candles.length - rangeCandles.length;
+  const pivotHighs = pivotIndexes(candles, "high")
+    .filter((index) => index >= pivotStart)
+    .map((index) => ({
+    index,
+    price: candles[index].high,
+  }));
+  const pivotLows = pivotIndexes(candles, "low")
+    .filter((index) => index >= pivotStart)
+    .map((index) => ({
+    index,
+    price: candles[index].low,
+  }));
+  const highPair = pivotHighs.slice(-2);
+  const lowPair = pivotLows.slice(-2);
+  const highChange = highPair.length < 2
+    ? null
+    : highPair[1].price - highPair[0].price;
+  const lowChange = lowPair.length < 2
+    ? null
+    : lowPair[1].price - lowPair[0].price;
+  const highSequence = highChange === null
+    ? "Unavailable"
+    : Math.abs(highChange) <= equalLevelTolerance
+    ? "EQH"
+    : highChange > 0
+    ? "HH"
+    : "LH";
+  const lowSequence = lowChange === null
+    ? "Unavailable"
+    : Math.abs(lowChange) <= equalLevelTolerance
+    ? "EQL"
+    : lowChange > 0
+    ? "HL"
+    : "LL";
+  const equalHigh = highSequence === "EQH"
+    ? (highPair[0].price + highPair[1].price) / 2
+    : null;
+  const equalLow = lowSequence === "EQL"
+    ? (lowPair[0].price + lowPair[1].price) / 2
+    : null;
+  const swingPoints: MarketStructureSnapshot["swingPoints"] = [
+    ...(highPair.length === 2
+      ? [{
+          time: candles[highPair[1].index].time,
+          price: highPair[1].price,
+          label: highSequence as "HH" | "LH" | "EQH",
+        }]
+      : []),
+    ...(lowPair.length === 2
+      ? [{
+          time: candles[lowPair[1].index].time,
+          price: lowPair[1].price,
+          label: lowSequence as "HL" | "LL" | "EQL",
+        }]
+      : []),
+  ];
+  const swingPattern = highSequence === "HH" && lowSequence === "HL"
+    ? "Higher highs + higher lows"
+    : highSequence === "LH" && lowSequence === "LL"
+    ? "Lower highs + lower lows"
+    : `Mixed structure · highs ${highSequence} / lows ${lowSequence}`;
+  const internalPivotStart = Math.max(0, candles.length - 20);
+  const internalLiquidityHigh = [...pivotHighs].reverse().find((pivot) =>
+    pivot.index >= internalPivotStart &&
+    pivot.price < externalLiquidityHigh - equalLevelTolerance
+  )?.price ?? null;
+  const internalLiquidityLow = [...pivotLows].reverse().find((pivot) =>
+    pivot.index >= internalPivotStart &&
+    pivot.price > externalLiquidityLow + equalLevelTolerance
+  )?.price ?? null;
+  const valueZone = latest.close > equilibrium + equalLevelTolerance
+    ? "premium"
+    : latest.close < equilibrium - equalLevelTolerance
+    ? "discount"
+    : "equilibrium";
+
+  return {
+    asOf: latest.time,
+    swingPattern,
+    highSequence,
+    lowSequence,
+    swingPoints,
+    equalHigh,
+    equalLow,
+    internalLiquidityHigh,
+    internalLiquidityLow,
+    externalLiquidityHigh,
+    externalLiquidityLow,
+    equilibrium,
+    valueZone,
+    equalLevelTolerance,
+  };
+}
+
 export function summarizeTimeframe(
   timeframe: TimeframeLabel,
   candles: Candle[],
@@ -234,6 +400,166 @@ export function combineTimeframes(timeframes: TimeframeSnapshot[]): MultiTimefra
   };
 }
 
+export function evaluateSetupQuality(
+  setup: CoachSetup,
+  indicators: Pick<IndicatorSnapshot, "direction" | "volumeRatio20">,
+  higherTimeframeDirection: MarketDirection
+): SetupQuality {
+  const sweepConfirmed = setup.sweepTime != null;
+  const structureConfirmed = setup.bosTime != null;
+  const fvgDetected = setup.fvg != null;
+  const retestConfirmed = setup.retestTime != null;
+  const entryConfirmed = retestConfirmed && setup.stage === "ENTRY CANDIDATE";
+  const momentumAligned = indicators.direction ===
+    (setup.direction === "LONG" ? "bullish" : "bearish");
+  const volumeConfirmed = indicators.volumeRatio20 != null &&
+    indicators.volumeRatio20 >= 1;
+  const timeframeAligned = higherTimeframeDirection ===
+    (setup.direction === "LONG" ? "bullish" : "bearish");
+
+  const entry = setup.entryZone
+    ? (setup.entryZone.low + setup.entryZone.high) / 2
+    : null;
+  const risk = entry == null || setup.stopLoss == null
+    ? null
+    : setup.direction === "LONG"
+    ? entry - setup.stopLoss
+    : setup.stopLoss - entry;
+  const reward = entry == null || setup.target1 == null
+    ? null
+    : setup.direction === "LONG"
+    ? setup.target1 - entry
+    : entry - setup.target1;
+  const riskReward = risk != null && reward != null &&
+      Number.isFinite(risk) && Number.isFinite(reward) && risk > 0 && reward > 0
+    ? reward / risk
+    : null;
+  const riskRewardConfirmed = riskReward != null && riskReward >= 1;
+
+  const components: SetupQualityComponent[] = [
+    {
+      key: "sweep",
+      label: "Liquidity sweep + close",
+      points: 20,
+      passed: sweepConfirmed,
+      mandatory: true,
+      explanation: sweepConfirmed
+        ? "A closed candle swept the swing and closed back through the level."
+        : "No qualifying closed-candle sweep has been detected.",
+    },
+    {
+      key: "structure",
+      label: "BOS / CHoCH",
+      points: 15,
+      passed: structureConfirmed,
+      mandatory: true,
+      explanation: structureConfirmed
+        ? `A confirmed close produced ${setup.bosType ?? "a structure break"}.`
+        : "Waiting for a candle close beyond the structure level.",
+    },
+    {
+      key: "fvg",
+      label: "FVG formation",
+      points: 10,
+      passed: fvgDetected,
+      mandatory: true,
+      explanation: fvgDetected
+        ? "A three-candle fair-value gap was detected."
+        : "No qualifying fair-value gap is present.",
+    },
+    {
+      key: "retest",
+      label: "FVG retest",
+      points: 15,
+      passed: retestConfirmed,
+      mandatory: true,
+      explanation: retestConfirmed
+        ? "Price returned to the detected fair-value gap."
+        : "Price has not confirmed a return to the fair-value gap.",
+    },
+    {
+      key: "entry-confirmation",
+      label: "Rejection / confirmation close",
+      points: 15,
+      passed: entryConfirmed,
+      mandatory: true,
+      explanation: entryConfirmed
+        ? "The retest candle closed with a directional reaction."
+        : "A directional close from the retest is still missing.",
+    },
+    {
+      key: "momentum",
+      label: "Momentum alignment",
+      points: 10,
+      passed: momentumAligned,
+      mandatory: false,
+      explanation: momentumAligned
+        ? "The EMA-derived direction agrees with this scenario."
+        : indicators.direction === "unavailable"
+        ? "EMA direction is unavailable for this data window."
+        : "The EMA-derived direction does not agree with this scenario.",
+    },
+    {
+      key: "volume",
+      label: "Relative volume",
+      points: 5,
+      passed: volumeConfirmed,
+      mandatory: false,
+      explanation: volumeConfirmed
+        ? "Volume is at or above its 20-candle average."
+        : indicators.volumeRatio20 == null
+        ? "The 20-candle volume baseline is unavailable."
+        : "Volume is below its 20-candle average.",
+    },
+    {
+      key: "timeframe-alignment",
+      label: "Higher-timeframe alignment",
+      points: 5,
+      passed: timeframeAligned,
+      mandatory: false,
+      explanation: timeframeAligned
+        ? "The available higher-timeframe bias agrees with this scenario."
+        : `Higher-timeframe bias is ${higherTimeframeDirection}; it does not confirm this scenario.`,
+    },
+    {
+      key: "risk-reward",
+      label: "Risk / reward",
+      points: 5,
+      passed: riskRewardConfirmed,
+      mandatory: true,
+      explanation: riskReward == null
+        ? "Pending: valid entry, stop, and first target are not all available."
+        : riskRewardConfirmed
+        ? `${riskReward.toFixed(2)}R to the first target (minimum 1.00R).`
+        : `${riskReward.toFixed(2)}R to the first target; minimum is 1.00R.`,
+    },
+  ];
+  const score = components.reduce(
+    (total, component) => total + (component.passed ? component.points : 0),
+    0
+  );
+  const invalidStage = [
+    "INVALIDATED",
+    "INVALID PLAN",
+    "SETUP STALE",
+    "TARGET REACHED · REASSESS",
+  ].includes(setup.stage);
+  const mandatoryPassed = components
+    .filter((component) => component.mandatory)
+    .every((component) => component.passed);
+
+  return {
+    direction: setup.direction,
+    score,
+    decision: invalidStage
+      ? "DISCARD"
+      : mandatoryPassed
+      ? "REVIEW MANUALLY"
+      : "WAIT",
+    components,
+  };
+}
+
 export function buildLocalAnalysis({
   market,
   timeframe,
@@ -253,6 +579,7 @@ export function buildLocalAnalysis({
 }): LocalAnalysis {
   const latestClosed = candles.at(-1);
   const indicators = calculateIndicators(candles);
+  const marketStructure = analyzeMarketStructure(candles, indicators.atr14);
   const direction = indicators.direction;
   const highs = pivotIndexes(candles, "high").map((index) => candles[index].high);
   const lows = pivotIndexes(candles, "low").map((index) => candles[index].low);
@@ -405,6 +732,13 @@ export function buildLocalAnalysis({
   const keyLevels = [
     { label: "Previous day high", price: previousDay?.high ?? null, kind: "reference" as const },
     { label: "Previous day low", price: previousDay?.low ?? null, kind: "reference" as const },
+    { label: "50-candle external high", price: marketStructure.externalLiquidityHigh, kind: "reference" as const },
+    { label: "50-candle external low", price: marketStructure.externalLiquidityLow, kind: "reference" as const },
+    { label: "Internal swing high", price: marketStructure.internalLiquidityHigh, kind: "reference" as const },
+    { label: "Internal swing low", price: marketStructure.internalLiquidityLow, kind: "reference" as const },
+    { label: "Equal highs", price: marketStructure.equalHigh, kind: "reference" as const },
+    { label: "Equal lows", price: marketStructure.equalLow, kind: "reference" as const },
+    { label: "50-candle equilibrium", price: marketStructure.equilibrium, kind: "reference" as const },
     { label: "Current day high", price: todayCandles.length ? Math.max(...todayCandles.map((candle) => candle.high)) : null, kind: "reference" as const },
     { label: "Current day low", price: todayCandles.length ? Math.min(...todayCandles.map((candle) => candle.low)) : null, kind: "reference" as const },
     { label: "Support", price: support, kind: "support" as const },
@@ -429,6 +763,7 @@ export function buildLocalAnalysis({
     mode: "LOCAL RULE-BASED",
     direction,
     indicators,
+    marketStructure,
     multiTimeframe: context,
     latestClosedTime: latestClosed?.time ?? null,
     currentDayHigh: todayCandles.length ? Math.max(...todayCandles.map((candle) => candle.high)) : null,
@@ -451,6 +786,9 @@ export function buildLocalAnalysis({
     readiness: activeSetup?.stage === "ENTRY CANDIDATE"
       ? "Entry conditions are detected by the rules. Review and approve any action manually; no real orders are sent."
       : "No entry-ready setup. Wait for each stated condition; no real orders are sent.",
+    setupQuality: setups.map((setup) =>
+      evaluateSetupQuality(setup, indicators, context.higherTimeframeDirection)
+    ),
     events,
     keyLevels,
   };

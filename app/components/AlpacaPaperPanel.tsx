@@ -45,6 +45,7 @@ function money(value: number | string | null | undefined) {
 export default function AlpacaPaperPanel() {
   const [status, setStatus] = useState<PaperBotStatus | null>(null);
   const [password, setPassword] = useState("");
+  const [passwordConfigured, setPasswordConfigured] = useState<boolean | null>(null);
   const [authenticated, setAuthenticated] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -80,6 +81,25 @@ export default function AlpacaPaperPanel() {
   useEffect(() => {
     void loadStatus();
   }, [loadStatus]);
+
+  useEffect(() => {
+    let active = true;
+    void fetch("/api/paper-bot/session", { cache: "no-store" })
+      .then(async (response) => response.ok
+        ? await response.json() as { passwordConfigured?: unknown }
+        : null)
+      .then((data) => {
+        if (active && typeof data?.passwordConfigured === "boolean") {
+          setPasswordConfigured(data.passwordConfigured);
+        }
+      })
+      .catch(() => {
+        if (active) setPasswordConfigured(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!authenticated) return;
@@ -161,7 +181,7 @@ export default function AlpacaPaperPanel() {
   }
 
   return (
-    <section className="panel alpaca-panel" aria-labelledby="alpaca-panel-heading">
+    <section id="paper-bot" className="panel alpaca-panel" aria-labelledby="alpaca-panel-heading">
       <div className="alpaca-heading">
         <div>
           <div className="eyebrow">ALPACA · PAPER ACCOUNT ONLY</div>
@@ -180,10 +200,13 @@ export default function AlpacaPaperPanel() {
         )}
       </div>
 
-      <div className="alpaca-warning">
-        The requested password is short and easy to guess. Keep this URL private;
-        use a stronger password before making it publicly reachable.
-      </div>
+      {passwordConfigured === false && !authenticated && (
+        <div className="alpaca-warning" role="status">
+          Dashboard access is not configured. Add PAPER_BOT_PANEL_PASSWORD in
+          your Vercel project&apos;s Environment Variables, then redeploy. Keep
+          the value private; it cannot be recovered from this page.
+        </div>
+      )}
 
       {loading ? (
         <div className="alpaca-state">Checking paper-bot status…</div>
@@ -199,7 +222,7 @@ export default function AlpacaPaperPanel() {
               placeholder="Enter password"
             />
           </label>
-          <button type="submit" className="primary-action" disabled={busy || !password}>
+          <button type="submit" className="primary-action" disabled={busy || !password || passwordConfigured === false}>
             {busy ? "Unlocking…" : "Unlock paper controls"}
           </button>
         </form>
