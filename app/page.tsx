@@ -18,19 +18,12 @@ import {
 import type { PaperChartSummary } from "./lib/paper-account";
 import type { PaperSignal } from "./lib/paper-signals";
 import type { LocalAnalysis } from "./lib/local-intelligence";
+import { parseCachedNews, type NewsArticle } from "./lib/news-cache";
 
 type Message = {
   role: "user" | "assistant";
   content: string;
   mode?: string;
-};
-
-type Article = {
-  title: string;
-  url: string;
-  source: string;
-  published: string | null;
-  country?: string | null;
 };
 
 type Setup = {
@@ -153,9 +146,11 @@ export default function Home() {
   const [marketSnapshot, setMarketSnapshot] = useState<MarketSnapshot | null>(null);
   const [paperSummary, setPaperSummary] = useState<PaperChartSummary | null>(null);
 
-  const [news, setNews] = useState<Article[]>([]);
+  const [news, setNews] = useState<NewsArticle[]>([]);
   const [newsCategory, setNewsCategory] = useState("all");
   const [newsStatus, setNewsStatus] = useState("Loading headlines");
+  const [newsRefreshing, setNewsRefreshing] = useState(false);
+  const [newsRetry, setNewsRetry] = useState(0);
   const [newsUpdated, setNewsUpdated] = useState("");
   const [newsFetchedCategory, setNewsFetchedCategory] = useState("all");
   const [newsBrief, setNewsBrief] = useState("");
@@ -167,8 +162,7 @@ export default function Home() {
     {
       role: "assistant",
       content:
-        "OpenRouter will answer when OPENROUTER_API_KEY is configured. If OpenRouter is unavailable, I will clearly switch to local rule-based market analysis.",
-      mode: "OPENROUTER · LOCAL FALLBACK READY",
+        "I'm your market partner. Ask what stands out, what could confirm a setup, or what would invalidate it.",
     },
   ]);
 
@@ -362,53 +356,110 @@ export default function Home() {
   // Keep external headlines on a slower cadence than the live market scan.
   useEffect(() => {
     let active = true;
+    let inFlight = false;
+    let hasSavedHeadlines = false;
+    let restoredCache = false;
+    let controller: AbortController | null = null;
+
+    try {
+      const saved = window.localStorage.getItem(`ma-news-cache:${newsCategory}`);
+      if (saved) {
+        const cached = parseCachedNews(JSON.parse(saved), newsCategory);
+        if (cached) {
+          restoredCache = true;
+          hasSavedHeadlines = cached.articles.length > 0;
+          setNews(cached.articles);
+          setNewsFetchedCategory(newsCategory);
+          setNewsUpdated(new Date(cached.retrievedAt).toLocaleTimeString());
+          setNewsStatus(
+            hasSavedHeadlines ? "Showing saved headlines · refreshing" : "Refreshing headlines"
+          );
+        }
+      }
+    } catch (error) {
+      console.warn("Could not restore saved headlines.", error);
+    }
+    if (!restoredCache) {
+      setNews([]);
+      setNewsFetchedCategory(newsCategory);
+      setNewsUpdated("");
+    }
 
     async function loadNews() {
-      setNewsStatus("Updating headlines");
+      if (!active || inFlight) return;
+      inFlight = true;
+      controller = new AbortController();
+      setNewsRefreshing(true);
+      if (!hasSavedHeadlines) setNewsStatus("Loading headlines");
 
       try {
         const response = await fetch(
           `/api/news?category=${encodeURIComponent(newsCategory)}`,
-          { cache: "no-store" }
+          { cache: "no-store", signal: controller.signal }
         );
-
         const data = await response.json();
-
         if (!response.ok) {
-          throw new Error(data.error || "News unavailable.");
+          throw new Error("News refresh failed.");
         }
+        const retrievedAt = typeof data.retrievedAt === "string"
+          ? data.retrievedAt
+          : new Date().toISOString();
+        const parsed = parseCachedNews({
+          category: data.category,
+          retrievedAt,
+          articles: data.articles,
+        }, newsCategory);
+        if (!parsed) throw new Error("News response had an invalid format.");
 
         if (!active) return;
-
-        setNews(Array.isArray(data.articles) ? data.articles : []);
+        setNews(parsed.articles);
         setNewsFetchedCategory(newsCategory);
-        setNewsUpdated(new Date().toLocaleTimeString());
-
+        setNewsUpdated(new Date(parsed.retrievedAt).toLocaleTimeString());
+        hasSavedHeadlines = parsed.articles.length > 0;
+        setNewsStatus(data.stale
+          ? "Showing cached headlines"
+          : `${data.provider || "News provider"} · ${parsed.articles.length} articles`);
+        try {
+          window.localStorage.setItem(
+            `ma-news-cache:${newsCategory}`,
+            JSON.stringify(parsed)
+          );
+        } catch (error) {
+          console.warn("Could not save headlines for offline use.", error);
+        }
+      } catch {
+        if (!active || controller?.signal.aborted) return;
         setNewsStatus(
-          `${data.provider || "News provider"} · ${
-            data.articleCount ?? 0
-          } articles`
+          hasSavedHeadlines
+            ? "Update unavailable · showing saved headlines"
+            : "News unavailable · tap Refresh to retry"
         );
-      } catch (error) {
-        if (!active) return;
-
-        setNewsStatus(
-          error instanceof Error ? error.message : "News feed unavailable"
-        );
+      } finally {
+        inFlight = false;
+        if (active) setNewsRefreshing(false);
       }
     }
 
     void loadNews();
 
-    const interval = setInterval(() => {
-      void loadNews();
+    const refreshWhenOnline = () => void loadNews();
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") void loadNews();
+    };
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === "visible") void loadNews();
     }, 180000);
+    window.addEventListener("online", refreshWhenOnline);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
 
     return () => {
       active = false;
-      clearInterval(interval);
+      controller?.abort();
+      window.clearInterval(interval);
+      window.removeEventListener("online", refreshWhenOnline);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [newsCategory]);
+  }, [newsCategory, newsRetry]);
 
   useEffect(() => {
     if (newsFetchedCategory !== newsCategory) return;
@@ -541,10 +592,10 @@ export default function Home() {
     setTradeEmotion("");
   }
 
-  async function sendMessage() {
-    const question = draft.trim();
+  async function sendMessage(questionOverride?: string): Promise<string | null> {
+    const question = (questionOverride ?? draft).trim();
 
-    if (!question || sending) return;
+    if (!question || sending) return null;
 
     const nextMessages: Message[] = [
       ...messages,
@@ -607,24 +658,28 @@ export default function Home() {
         throw new Error(data.error || "Local market analysis request failed.");
       }
 
+      const reply = typeof data.reply === "string"
+        ? data.reply
+        : "I couldn't form a response from the current market context.";
       setMessages([
         ...nextMessages,
         {
           role: "assistant",
-          content: data.reply || "No response text was returned.",
-          mode: typeof data.mode === "string" ? data.mode : "MODE UNKNOWN",
+          content: reply,
+          mode: data.mode === "LOCAL INTELLIGENCE" ? data.mode : undefined,
         },
       ]);
+      return reply;
     } catch (error) {
+      console.warn("Advisor request failed.", error);
       setMessages([
         ...nextMessages,
         {
           role: "assistant",
-          content: `Advisor response is unavailable: ${
-            error instanceof Error ? error.message : "Unknown error"
-          }`,
+          content: "I couldn't reach the advisor just now. Please try again.",
         },
       ]);
+      return null;
     } finally {
       setSending(false);
     }
@@ -783,6 +838,8 @@ export default function Home() {
               onTimeframeChange={setTimeframe}
               setups={setups}
               onMarketUpdate={handleMarketUpdate}
+              onVoiceMessage={sendMessage}
+              voiceBusy={sending}
               paperSummary={paperSummary}
               keyLevels={scanData?.analysis?.keyLevels}
               coachAnalysis={scanData?.analysis}
@@ -983,7 +1040,17 @@ export default function Home() {
               </p>
             </div>
 
-            <span className="feed-pill">{newsStatus}</span>
+            <div className="news-feed-controls">
+              <span className="feed-pill" aria-live="polite">{newsStatus}</span>
+              <button
+                type="button"
+                className="news-refresh"
+                onClick={() => setNewsRetry((retry) => retry + 1)}
+                disabled={newsRefreshing}
+              >
+                {newsRefreshing ? "Refreshing…" : "Refresh"}
+              </button>
+            </div>
           </div>
 
           <div className="category-tabs">
@@ -1052,7 +1119,7 @@ export default function Home() {
         <section id="advisor" className="panel advisor-panel">
           <div className="advisor-header">
             <div>
-              <div className="eyebrow">OPENROUTER CHAT · LOCAL FALLBACK · LIVE DASHBOARD CONTEXT</div>
+              <div className="eyebrow">LIVE MARKET CONTEXT</div>
               <h3>Talk to your market advisor</h3>
               <p className="muted">
                 Ask: &quot;What are you seeing?&quot;, &quot;What confirms the
@@ -1103,7 +1170,9 @@ export default function Home() {
                 <div>
                   <small>
                     {message.role === "assistant" ? "MARKET ADVISOR" : "YOU"}
-                    {message.role === "assistant" && message.mode ? ` · ${message.mode}` : ""}
+                    {message.role === "assistant" && message.mode === "LOCAL INTELLIGENCE"
+                      ? " · LOCAL INTELLIGENCE"
+                      : ""}
                   </small>
                   <p>{message.content}</p>
                 </div>
@@ -1111,7 +1180,7 @@ export default function Home() {
             ))}
 
             {sending && (
-              <div className="typing">OpenRouter or local rules are processing the latest context…</div>
+              <div className="typing">Thinking…</div>
             )}
           </div>
 
@@ -1134,9 +1203,8 @@ export default function Home() {
           </form>
 
           <div className="chat-foot">
-            OpenRouter is used when configured. If it is unavailable, the response
-            is labeled as a local fallback. Market analysis is educational and
-            never sends a real trade order.
+            I use the current dashboard context to explain signals and risks.
+            This advisor does not place real trade orders.
           </div>
         </section>
 
@@ -1883,6 +1951,35 @@ export default function Home() {
           color: #7387a1;
           font-size: 10px;
           margin: 12px 0;
+        }
+
+        .news-feed-controls {
+          display: flex;
+          align-items: center;
+          justify-content: flex-end;
+          gap: 8px;
+          max-width: 100%;
+          min-width: 0;
+        }
+
+        .news-feed-controls .feed-pill {
+          white-space: normal;
+          overflow-wrap: anywhere;
+          text-align: right;
+        }
+
+        .news-refresh {
+          flex: 0 0 auto;
+          padding: 7px 10px;
+          border: 1px solid #2b4359;
+          border-radius: 20px;
+          background: #122133;
+          color: #c7d5e5;
+          font-size: 10px;
+        }
+
+        .news-refresh:disabled {
+          opacity: .6;
         }
 
         .news-list {

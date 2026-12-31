@@ -1,9 +1,9 @@
-import { NextRequest, NextResponse } from "next/server";
+import { NextRequest, NextResponse } from "next/server.js";
 import {
   PAPER_BOT_COOKIE,
   verifyPaperBotSession,
-} from "../../lib/paper-bot-auth";
-import { isSameOriginRequest } from "../../lib/paper-bot-origin";
+} from "../../lib/paper-bot-auth.ts";
+import { isSameOriginRequest } from "../../lib/paper-bot-origin.ts";
 
 export const runtime = "nodejs";
 
@@ -20,10 +20,21 @@ function workerConfiguration() {
     throw new Error("Paper bot worker connection is not configured.");
   }
 
-  const url = new URL(workerUrl);
+  let url: URL;
+  try {
+    url = new URL(workerUrl);
+  } catch {
+    throw new Error("PAPER_BOT_WORKER_URL must be a valid absolute URL.");
+  }
+  const isLocalWorker = ["localhost", "127.0.0.1"].includes(url.hostname);
+  if (process.env.NODE_ENV === "production" && isLocalWorker) {
+    throw new Error(
+      "The deployed app cannot reach a localhost paper worker. Set PAPER_BOT_WORKER_URL to the worker's public HTTPS address."
+    );
+  }
   if (
     url.protocol !== "https:" &&
-    !["localhost", "127.0.0.1"].includes(url.hostname)
+    !isLocalWorker
   ) {
     throw new Error("Paper bot worker URL must use HTTPS.");
   }
@@ -36,16 +47,28 @@ async function workerRequest(
   enabled?: boolean
 ) {
   const { url, workerSecret } = workerConfiguration();
-  const response = await fetch(url, {
-    method,
-    headers: {
-      Authorization: `Bearer ${workerSecret}`,
-      ...(method === "POST" ? { "Content-Type": "application/json" } : {}),
-    },
-    ...(method === "POST" ? { body: JSON.stringify({ enabled }) } : {}),
-    cache: "no-store",
-    signal: AbortSignal.timeout(15_000),
-  });
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method,
+      headers: {
+        Authorization: `Bearer ${workerSecret}`,
+        ...(method === "POST" ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(method === "POST" ? { body: JSON.stringify({ enabled }) } : {}),
+      cache: "no-store",
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError") {
+      throw new Error(
+        "Paper bot worker timed out. Check that the worker is running and reachable."
+      );
+    }
+    throw new Error(
+      "Cannot reach the paper bot worker. Check its public URL, HTTPS setup, and service health."
+    );
+  }
   let data: unknown;
   try {
     data = await response.json();

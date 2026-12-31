@@ -50,6 +50,12 @@ PAPER_BOT_WORKER_URL=https://<your-worker-host>
 PAPER_BOT_WORKER_SECRET=<same random secret configured on the worker>
 ```
 
+For a Vercel deployment, `PAPER_BOT_WORKER_URL` must be the worker service's
+public HTTPS URL. `localhost` refers to the Vercel function itself, not the
+machine running the worker, so a localhost URL will fail with a connection
+error. The worker must run continuously on a separate host with persistent
+storage.
+
 For local development, omit `PAPER_BOT_APP_ORIGIN`; the app validates the
 request host and forwarded proxy headers. In production, set it to the exact
 public origin used in the browser. Ensure the reverse proxy overwrites
@@ -85,8 +91,10 @@ Use API credentials generated for the Alpaca **paper** account. The worker
 rejects non-HTTPS market-data URLs except localhost and exposes only a basic
 health response without authentication; its account data and controls require
 the shared worker secret. The Next app keeps that secret server-side, but its
-account/status and bot-control routes have no user login. Anyone who can reach
-the public Next app can view paper account details and toggle the bot.
+account/status and bot-control routes also require the dashboard's signed
+session, created after the user enters `PAPER_BOT_PANEL_PASSWORD`. Do not remove
+that login from a public deployment: it protects account details and the ability
+to start or pause automated paper entries.
 
 Install dependencies and build/deploy the Next app using the host's normal
 Node.js deployment flow. On the separate always-on worker service, install the

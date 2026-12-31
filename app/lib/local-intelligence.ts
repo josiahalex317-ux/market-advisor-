@@ -839,17 +839,17 @@ export function buildLocalChatReply(question: string, context: unknown): string 
 
   if (lowerQuestion.includes("wait") || lowerQuestion.includes("confirm") ||
       lowerQuestion.includes("next") || lowerQuestion.includes("trigger")) {
-    return `LOCAL RULE-BASED MODE — ${String(latest.whatToWaitFor ?? "A current local analysis is not available.")}\nNext reference: ${readablePrice(latest.nextKeyLevel)}. ${String(latest.invalidation ?? "")}`;
+    return `${String(latest.whatToWaitFor ?? "A current market analysis is not available.")}\nNext reference: ${readablePrice(latest.nextKeyLevel)}. ${String(latest.invalidation ?? "")}`;
   }
   if (lowerQuestion.includes("invalid") || lowerQuestion.includes("stop loss") ||
       lowerQuestion.includes("stop-loss")) {
-    return `LOCAL RULE-BASED MODE — ${String(latest.invalidation ?? "No invalidation level is available.")}\n${setupText || "No scanner setup details are available."}`;
+    return `${String(latest.invalidation ?? "No invalidation level is available.")}\n${setupText || "No scanner setup details are available."}`;
   }
   if (lowerQuestion.includes("long") || lowerQuestion.includes("short") ||
       lowerQuestion.includes("setup") || lowerQuestion.includes("entry")) {
-    return `LOCAL RULE-BASED MODE — Long scenario: ${String(latest.longScenario ?? "unavailable")}\nShort scenario: ${String(latest.shortScenario ?? "unavailable")}\n${setupText || "No scanner setup details are available."}\n${String(latest.readiness ?? "No readiness assessment is available.")}`;
+    return `Long scenario: ${String(latest.longScenario ?? "unavailable")}\nShort scenario: ${String(latest.shortScenario ?? "unavailable")}\n${setupText || "No scanner setup details are available."}\n${String(latest.readiness ?? "No readiness assessment is available.")}`;
   }
-  return `LOCAL RULE-BASED MODE — ${String(latest.whatHappened ?? "No local market commentary is available.")}\n${String(latest.whyItMatters ?? "")}\n${String(latest.readiness ?? "")}\n${setupText || "No scanner setup details are available."}`;
+  return `${String(latest.whatHappened ?? "No market commentary is available.")}\n${String(latest.whyItMatters ?? "")}\n${String(latest.readiness ?? "")}\n${setupText || "No scanner setup details are available."}`;
 }
 
 export function buildLocalNewsBrief(market: string, headlines: Array<{ title: string; source: string }>): string {

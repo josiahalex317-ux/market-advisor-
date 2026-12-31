@@ -1,6 +1,26 @@
-import { NextResponse } from "next/server";
+import { NextResponse } from "next/server.js";
 
 export const runtime = "nodejs";
+
+type NewsArticle = {
+  title: string;
+  url: string;
+  source: string;
+  published: string | null;
+  country: string | null;
+  language: string | null;
+  image: string | null;
+};
+
+type CachedNews = {
+  articles: NewsArticle[];
+  retrievedAt: string;
+};
+
+const cachedNews = new Map<string, CachedNews>();
+const cacheHeaders = {
+  "Cache-Control": "public, max-age=0, s-maxage=60, stale-while-revalidate=300",
+};
 
 const categories: Record<string, string> = {
   all: '(financial markets OR economy OR stocks OR cryptocurrency OR gold OR oil OR Federal Reserve OR inflation OR geopolitics)',
@@ -12,19 +32,40 @@ const categories: Record<string, string> = {
   geopolitics: '(trade war OR tariffs OR sanctions OR war OR central bank OR energy crisis)',
 };
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseArticle(value: unknown): NewsArticle | null {
+  if (!isRecord(value) || typeof value.title !== "string" ||
+      typeof value.url !== "string" || !value.title || !value.url) {
+    return null;
+  }
+
+  return {
+    title: value.title,
+    url: value.url,
+    source: typeof value.domain === "string" ? value.domain : "Unknown publisher",
+    published: typeof value.seendate === "string" ? value.seendate : null,
+    country: typeof value.sourcecountry === "string" ? value.sourcecountry : null,
+    language: typeof value.language === "string" ? value.language : null,
+    image: typeof value.socialimage === "string" ? value.socialimage : null,
+  };
+}
+
 export async function GET(request: Request) {
+  const url = new URL(request.url);
+  const category = url.searchParams.get("category") || "all";
+  const query = categories[category];
+
+  if (!query) {
+    return NextResponse.json(
+      { error: "Unknown news category." },
+      { status: 400 }
+    );
+  }
+
   try {
-    const url = new URL(request.url);
-    const category = url.searchParams.get("category") || "all";
-    const query = categories[category];
-
-    if (!query) {
-      return NextResponse.json(
-        { error: "Unknown news category." },
-        { status: 400 }
-      );
-    }
-
     const params = new URLSearchParams({
       query: query + " sourcelang:English",
       mode: "ArtList",
@@ -44,38 +85,50 @@ export async function GET(request: Request) {
     );
 
     if (!response.ok) {
-      return NextResponse.json(
-        { error: "The global news provider is temporarily unavailable." },
-        { status: 502 }
-      );
+      throw new Error(`News provider returned HTTP ${response.status}.`);
     }
 
-    const data = await response.json();
+    const data: unknown = await response.json();
+    if (!isRecord(data) || !Array.isArray(data.articles)) {
+      throw new Error("News provider returned an invalid article list.");
+    }
 
-    const articles = (data.articles || [])
-      .filter((item: any) => item.title && item.url)
-      .map((item: any) => ({
-        title: item.title,
-        url: item.url,
-        source: item.domain || "Unknown publisher",
-        published: item.seendate || null,
-        country: item.sourcecountry || null,
-        language: item.language || null,
-        image: item.socialimage || null,
-      }));
+    const articles = data.articles
+      .map(parseArticle)
+      .filter((article): article is NewsArticle => article !== null);
+    const retrievedAt = new Date().toISOString();
+    cachedNews.set(category, { articles, retrievedAt });
 
     return NextResponse.json({
       category,
       provider: "GDELT Project",
-      retrievedAt: new Date().toISOString(),
+      retrievedAt,
       articleCount: articles.length,
       articles,
+      stale: false,
       note: "Headlines are sourced from external publishers. Verify the original article before acting on them.",
-    });
-  } catch {
+    }, { headers: cacheHeaders });
+  } catch (error) {
+    console.warn(
+      "Global news refresh failed.",
+      error instanceof Error ? error.message : "Unknown news provider error."
+    );
+    const cached = cachedNews.get(category);
+    if (cached) {
+      return NextResponse.json({
+        category,
+        provider: "GDELT Project",
+        retrievedAt: cached.retrievedAt,
+        articleCount: cached.articles.length,
+        articles: cached.articles,
+        stale: true,
+        note: "Showing the most recently cached headlines because the provider did not respond.",
+      }, { headers: { "Cache-Control": "no-store" } });
+    }
+
     return NextResponse.json(
-      { error: "Unable to retrieve global news right now." },
-      { status: 502 }
+      { error: "News is temporarily unavailable. Please try again shortly." },
+      { status: 502, headers: { "Cache-Control": "no-store" } }
     );
   }
 }

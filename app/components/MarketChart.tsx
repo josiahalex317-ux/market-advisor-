@@ -11,9 +11,9 @@ import {
   createSeriesMarkers,
   type IChartApi,
   type ISeriesApi,
-  type MouseEventParams,
   type UTCTimestamp,
 } from "lightweight-charts";
+import AdvisorVoiceControl from "./AdvisorVoiceControl";
 import {
   getCandleBucketStart,
   MARKET_PRODUCTS,
@@ -107,6 +107,8 @@ type Props = {
   onTimeframeChange: (timeframe: MarketTimeframeSeconds) => void;
   setups: Setup[];
   onMarketUpdate: (snapshot: MarketSnapshot) => void;
+  onVoiceMessage: (question: string) => Promise<string | null>;
+  voiceBusy: boolean;
   paperSummary: PaperChartSummary | null;
   keyLevels?: LocalAnalysis["keyLevels"];
   coachAnalysis?: LocalAnalysis;
@@ -289,6 +291,8 @@ export default function MarketChart({
   onTimeframeChange,
   setups,
   onMarketUpdate,
+  onVoiceMessage,
+  voiceBusy,
   paperSummary,
   keyLevels = EMPTY_KEY_LEVELS,
   coachAnalysis,
@@ -791,48 +795,6 @@ export default function MarketChart({
 
     refreshOverlaysRef.current = refreshOverlays;
 
-    const drawingClickHandler = (event: MouseEventParams) => {
-      const tool = drawingToolRef.current;
-      const point = event.point;
-      if (!tool || !point) return;
-
-      const time = chart.timeScale().coordinateToTime(point.x);
-      const price = candleSeries.coordinateToPrice(point.y);
-      if (typeof time !== "number" || price === null) return;
-
-      const chartPoint = { time, price };
-      if (tool === "horizontal") {
-        setDrawings((current) => [
-          ...current,
-          {
-            id: `${Date.now()}-${current.length}`,
-            type: tool,
-            points: [chartPoint],
-          },
-        ]);
-        return;
-      }
-
-      const firstPoint = pendingPointRef.current;
-      if (!firstPoint) {
-        pendingPointRef.current = chartPoint;
-        setPendingPoint(chartPoint);
-        return;
-      }
-
-      setDrawings((current) => [
-        ...current,
-        {
-          id: `${Date.now()}-${current.length}`,
-          type: tool,
-          points: [firstPoint, chartPoint],
-        },
-      ]);
-      pendingPointRef.current = null;
-      setPendingPoint(null);
-    };
-    chart.subscribeClick(drawingClickHandler);
-
     const visibleRangeChanged = () => {
       setDrawingRevision((revision) => revision + 1);
     };
@@ -1171,7 +1133,6 @@ export default function MarketChart({
       if (reconnectTimeout !== null) window.clearTimeout(reconnectTimeout);
       socket?.close();
       refreshOverlaysRef.current = null;
-      chart.unsubscribeClick(drawingClickHandler);
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(visibleRangeChanged);
       chartRef.current = null;
       candleSeriesRef.current = null;
@@ -1204,6 +1165,60 @@ export default function MarketChart({
     setDrawingTool(nextTool);
     setPendingPoint(null);
     pendingPointRef.current = null;
+  }
+
+  function recordDrawingPoint(x: number, y: number) {
+    const chart = chartRef.current;
+    const series = candleSeriesRef.current;
+    const tool = drawingToolRef.current;
+    if (!chart || !series || !tool) return;
+
+    const time = chart.timeScale().coordinateToTime(x);
+    const price = series.coordinateToPrice(y);
+    if (typeof time !== "number" || price === null || !Number.isFinite(price)) {
+      return;
+    }
+
+    const point = { time, price };
+    if (tool === "horizontal") {
+      setDrawings((current) => [
+        ...current,
+        { id: `${Date.now()}-${current.length}`, type: tool, points: [point] },
+      ]);
+      return;
+    }
+
+    const firstPoint = pendingPointRef.current;
+    if (!firstPoint) {
+      pendingPointRef.current = point;
+      setPendingPoint(point);
+      return;
+    }
+
+    setDrawings((current) => [
+      ...current,
+      {
+        id: `${Date.now()}-${current.length}`,
+        type: tool,
+        points: [firstPoint, point],
+      },
+    ]);
+    pendingPointRef.current = null;
+    setPendingPoint(null);
+  }
+
+  function handleDrawingPointerDown(event: React.PointerEvent<HTMLDivElement>) {
+    if (!drawingToolRef.current) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function handleDrawingPointerUp(event: React.PointerEvent<HTMLDivElement>) {
+    if (!drawingToolRef.current) return;
+    event.preventDefault();
+    const bounds = containerRef.current?.getBoundingClientRect();
+    if (!bounds) return;
+    recordDrawingPoint(event.clientX - bounds.left, event.clientY - bounds.top);
   }
 
   function toggleIndicator(indicator: keyof IndicatorVisibility) {
@@ -1437,6 +1452,10 @@ export default function MarketChart({
         </div>
 
         <div className="market-chart-actions">
+          <AdvisorVoiceControl
+            disabled={voiceBusy}
+            onSend={onVoiceMessage}
+          />
           <label className="market-chart-select">
             Market
             <select value={market} onChange={e => onMarketChange(e.target.value)}>
@@ -1689,6 +1708,12 @@ export default function MarketChart({
 
       <div className="market-chart-plot">
         <div ref={containerRef} className="market-chart-canvas" />
+        <div
+          className={`chart-drawing-input${drawingTool ? " active" : ""}`}
+          aria-hidden="true"
+          onPointerDown={handleDrawingPointerDown}
+          onPointerUp={handleDrawingPointerUp}
+        />
         <svg
           className="market-chart-drawings"
           viewBox={`0 0 ${plotSize.width} ${plotSize.height}`}
@@ -1753,6 +1778,8 @@ export default function MarketChart({
         .market-chart-timeframes button.selected { background:#17413f; color:#78e5d8; border-color:#327c78; }
         .market-chart-plot { position:relative; width:100%; height:390px; min-height:320px; }
         .market-chart-canvas { width:100%; height:100%; }
+        .chart-drawing-input { position:absolute; z-index:2; inset:0; pointer-events:none; }
+        .chart-drawing-input.active { pointer-events:auto; touch-action:none; cursor:crosshair; }
         .market-chart-drawings { position:absolute; inset:0; width:100%; height:100%; overflow:hidden; pointer-events:none; }
         .automatic-fvg rect { stroke-width:1; }
         .automatic-fvg rect { stroke-width:2; }

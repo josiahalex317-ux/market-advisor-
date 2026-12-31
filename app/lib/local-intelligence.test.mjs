@@ -226,7 +226,7 @@ test("local chat identifies its deterministic mode and uses supplied analysis va
     },
     setups: [],
   });
-  assert.match(reply, /LOCAL RULE-BASED MODE/);
+  assert.doesNotMatch(reply, /LOCAL RULE-BASED MODE/);
   assert.match(reply, /confirmed close above 102/);
   assert.match(reply, /Invalid below 98/);
 });

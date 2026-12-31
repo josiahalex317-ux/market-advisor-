@@ -40,9 +40,10 @@ process and persistent disk required by the Alpaca paper worker. Deploy that
 worker separately on a host with a persistent volume, run one worker instance,
 and configure the app's `PAPER_BOT_WORKER_URL` and
 `PAPER_BOT_WORKER_SECRET` in Vercel. Set `PAPER_BOT_PANEL_PASSWORD` to a strong,
-unique password before enabling the panel. Keep Alpaca paper-account API keys
-on the worker host only; never add them to Vercel or browser-visible
-environment variables.
+unique password before enabling the panel. `PAPER_BOT_WORKER_URL` must be the
+worker's public HTTPS URL, not `localhost`; Vercel cannot reach a worker running
+on your computer. Keep Alpaca paper-account API keys on the worker host only;
+never add them to Vercel or browser-visible environment variables.
 
 See [ALPACA_PAPER_BOT.md](./ALPACA_PAPER_BOT.md) for the worker's required
 environment variables, setup, and operational limitations.

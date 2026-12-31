@@ -80,24 +80,24 @@ Use only prices, indicators, timestamps, candle analysis, setup levels, and jour
       });
       return NextResponse.json({
         reply: result.text,
-        mode: "OPENROUTER",
+        mode: "AI ADVISOR",
         model: result.model,
       });
     } catch (error) {
       const reason = error instanceof Error ? error.message : "OpenRouter is unavailable.";
       console.warn("OpenRouter chat failed; returning local analysis.", reason);
       return NextResponse.json({
-        reply: `${buildLocalChatReply(latestUserMessage.content.slice(0, 1000), contextValue)}\n\nOpenRouter is unavailable (${reason}); this answer came from local rules.`,
-        mode: "LOCAL FALLBACK",
+        reply: `${buildLocalChatReply(latestUserMessage.content.slice(0, 1000), contextValue)}\n\nI'm using local market intelligence for this reply.`,
+        mode: "LOCAL INTELLIGENCE",
       });
     }
   }
 
   return NextResponse.json({
-    reply: buildLocalChatReply(
+    reply: `${buildLocalChatReply(
       latestUserMessage.content.slice(0, 1000),
       contextValue
-    ),
-    mode: "LOCAL RULE-BASED",
+    )}\n\nI'm using local market intelligence for this reply.`,
+    mode: "LOCAL INTELLIGENCE",
   });
 }
