@@ -3,7 +3,7 @@
   "private": true,
   "dependencies": {
     "lightweight-charts": "^5.4.0",
-    "lucide-react": "^1.97.0",
+    "lucide-react": "^1.98.0",
     "next": "^16.5.3",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
@@ -28,5 +28,6 @@
     "@types/react": "^19.3.4",
     "typescript": "^7.1.2"
   },
-  "name": "market-advisor-ai"
+  "name": "market-advisor-ai",
+  "type": "module"
 }
