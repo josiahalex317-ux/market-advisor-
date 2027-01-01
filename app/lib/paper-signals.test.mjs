@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildPaperSignals } from "./paper-signals.ts";
+import {
+  buildPaperSignals,
+  enforceMinimumRewardRisk,
+} from "./paper-signals.ts";
 
 const makeCandles = (closes, startTime, overrides = {}) =>
   closes.map((close, index) => {
@@ -27,7 +30,15 @@ test("EMA pullback requires a closed candle to reclaim EMA 20 in trend", () => {
 
   const signals = buildPaperSignals(candles, 60, [], 1_000 + 85 * 60);
 
-  assert.ok(signals.some((signal) => signal.strategy === "ema-pullback"));
+  const signal = signals.find((item) => item.strategy === "ema-pullback");
+  assert.ok(signal);
+  assert.ok(
+    Math.abs(
+      (signal.targetPrice - signal.referencePrice) /
+        (signal.referencePrice - signal.stopLoss) -
+        3
+    ) < 1e-8
+  );
 });
 
 test("RSI reversal requires a cross back above 30 and a higher close", () => {
@@ -49,7 +60,15 @@ test("RSI reversal requires a cross back above 30 and a higher close", () => {
     2_000 + closes.length * 60
   );
 
-  assert.ok(signals.some((signal) => signal.strategy === "rsi-reversal"));
+  const signal = signals.find((item) => item.strategy === "rsi-reversal");
+  assert.ok(signal);
+  assert.ok(
+    Math.abs(
+      (signal.targetPrice - signal.referencePrice) /
+        (signal.referencePrice - signal.stopLoss) -
+        3
+    ) < 1e-8
+  );
 });
 
 test("liquidity retest paper signal needs a closed candle inside its entry zone", () => {
@@ -72,6 +91,14 @@ test("liquidity retest paper signal needs a closed candle inside its entry zone"
   );
 
   assert.ok(signals.some((signal) => signal.strategy === "liquidity-retest"));
+  const signal = signals.find((item) => item.strategy === "liquidity-retest");
+  assert.ok(
+    Math.abs(
+      (signal.targetPrice - signal.referencePrice) /
+        (signal.referencePrice - signal.stopLoss) -
+        3
+    ) < 1e-8
+  );
 
   const incompleteCandleSignals = buildPaperSignals(
     candles,
@@ -80,4 +107,21 @@ test("liquidity retest paper signal needs a closed candle inside its entry zone"
     signalTime + 30
   );
   assert.deepEqual(incompleteCandleSignals, []);
+});
+
+test("the selected paper target never falls below its configured R multiple", () => {
+  const signal = {
+    strategy: "ema-pullback",
+    direction: "LONG",
+    signalCandleTime: 1,
+    referencePrice: 100,
+    stopLoss: 99,
+    targetPrice: 103,
+  };
+  const [fourRSignal] = enforceMinimumRewardRisk([signal], 4);
+  const risk = Math.abs(fourRSignal.referencePrice - fourRSignal.stopLoss);
+  const reward = fourRSignal.direction === "LONG"
+    ? fourRSignal.targetPrice - fourRSignal.referencePrice
+    : fourRSignal.referencePrice - fourRSignal.targetPrice;
+  assert.equal(reward / risk, 4);
 });

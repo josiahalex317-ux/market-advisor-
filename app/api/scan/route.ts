@@ -3,10 +3,17 @@ import {
   aggregateCandles,
   countMissingCandles,
   getMarketTimeframe,
+  isAlpacaStockSymbol,
   isMarketProduct,
   type Candle,
+  type MarketTimeframeSeconds,
 } from "../../lib/market-data";
-import { fetchCoinbaseCandles } from "../../lib/providers/coinbase";
+import { fetchVestMarketCandles } from "../../lib/providers/vestmarkets";
+import {
+  fetchCoinbaseCandles,
+  isCoinbaseProduct,
+} from "../../lib/providers/coinbase";
+import { fetchAlpacaStockCandles } from "../../lib/providers/alpaca-market-data";
 import { buildPaperSignals } from "../../lib/paper-signals";
 import {
   buildLocalAnalysis,
@@ -333,18 +340,38 @@ function analyzeDirection(
 
 export async function GET(request: Request) {
   const url = new URL(request.url);
-  const product = url.searchParams.get("product") || "BTC-USD";
+  const provider = url.searchParams.get("provider") || "vest";
+  const product = url.searchParams.get("product") ||
+    (provider === "coinbase" ? "BTC-USD" : provider === "alpaca" ? "AAPL" : "BTC-PERP");
   const granularity = Number(url.searchParams.get("granularity") || 300);
   const timeframe = getMarketTimeframe(granularity);
+  const supportedProduct = provider === "coinbase"
+    ? isCoinbaseProduct(product)
+    : provider === "alpaca"
+      ? isAlpacaStockSymbol(product)
+      : provider === "vest" && isMarketProduct(product);
 
-  if (!isMarketProduct(product) || !timeframe) {
+  if (!supportedProduct || !timeframe) {
     return NextResponse.json(
-      { error: "Unsupported product or timeframe." },
+      { error: "Unsupported market provider, product, or timeframe." },
       { status: 400 }
     );
   }
 
   try {
+    async function fetchCandles(seconds: MarketTimeframeSeconds) {
+      if (provider === "coinbase" && isCoinbaseProduct(product)) {
+        return fetchCoinbaseCandles(product, seconds);
+      }
+      if (provider === "alpaca" && isAlpacaStockSymbol(product)) {
+        return fetchAlpacaStockCandles(product, seconds);
+      }
+      if (provider === "vest" && isMarketProduct(product)) {
+        return fetchVestMarketCandles(product, seconds);
+      }
+      throw new Error("Unsupported market provider or product.");
+    }
+
     const requestedFrames: Array<{ label: TimeframeLabel; seconds: 60 | 300 | 900 | 3600 | 14400 | 86400 }> = [
       { label: "1m", seconds: 60 },
       { label: "5m", seconds: 300 },
@@ -355,7 +382,7 @@ export async function GET(request: Request) {
     ];
     const scans = await Promise.all(requestedFrames.map(async (frame) => {
       try {
-        const providerCandles = await fetchCoinbaseCandles(product, frame.seconds);
+        const providerCandles = await fetchCandles(frame.seconds);
         return {
           ...frame,
           candles: aggregateCandles(providerCandles, frame.seconds),
@@ -372,7 +399,7 @@ export async function GET(request: Request) {
     const selectedCandles = timeframe.seconds === 1800 || timeframe.seconds === 21600 ||
         timeframe.seconds === 604800
       ? aggregateCandles(
-          await fetchCoinbaseCandles(product, timeframe.seconds),
+          await fetchCandles(timeframe.seconds),
           timeframe.seconds
         )
       : scans.find((scan) => scan.seconds === timeframe.seconds)?.candles ?? [];
@@ -421,7 +448,11 @@ export async function GET(request: Request) {
     return NextResponse.json({
       product,
       granularity,
-      source: "Coinbase Exchange",
+      source: provider === "coinbase"
+        ? "Coinbase Exchange"
+        : provider === "alpaca"
+          ? "Alpaca IEX"
+          : "Vest Markets",
       intelligenceMode: "LOCAL RULE-BASED",
       retrievedAt: new Date().toISOString(),
       stale:
@@ -440,16 +471,18 @@ export async function GET(request: Request) {
         selected: primaryTimeframe ?? null,
         multiTimeframe,
       },
-      paperTrading: {
-        timeframeSeconds: timeframe.seconds,
-        latestClosedCandleTime: closedCandles.at(-1)?.time ?? null,
-        strategySignals: buildPaperSignals(
-          closedCandles,
-          timeframe.seconds,
-          setups,
-          nowSeconds
-        ),
-      },
+      ...(provider === "vest" && {
+        paperTrading: {
+          timeframeSeconds: timeframe.seconds,
+          latestClosedCandleTime: closedCandles.at(-1)?.time ?? null,
+          strategySignals: buildPaperSignals(
+            closedCandles,
+            timeframe.seconds,
+            setups,
+            nowSeconds
+          ),
+        },
+      }),
       note: "Rule-based educational analysis, not a validated trading system or trade instruction. Targets are illustrative 1R/2R references.",
     });
   } catch (error) {

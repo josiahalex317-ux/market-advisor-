@@ -6,17 +6,33 @@ import MarketChart, { type MarketSnapshot } from "./components/MarketChart";
 import LiveMarketCoach from "./components/LiveMarketCoach";
 import PaperTradingDesk from "./components/PaperTradingDesk";
 import TradingLab, { type StrategyId } from "./components/TradingLab";
+import EvaluationStrategyPanel from "./components/EvaluationStrategyPanel";
 import {
   buildTradingProfile,
   type EmotionTag,
   type JournalTrade,
 } from "./lib/trading-profile";
 import {
+  ALPACA_STOCK_SYMBOLS,
+  COINBASE_PRODUCTS,
+  isAlpacaStockSymbol,
+  isCoinbaseProduct,
+  isMarketProduct,
+  MARKET_PRODUCTS,
   MARKET_TIMEFRAMES,
+  type AlpacaStockSymbol,
+  type CoinbaseProduct,
   type MarketTimeframeSeconds,
 } from "./lib/market-data";
 import type { PaperChartSummary } from "./lib/paper-account";
-import type { PaperSignal } from "./lib/paper-signals";
+import {
+  DEFAULT_FUNDED_ACCOUNT_PLAN,
+  getFundedAccountKey,
+  getFundedAccountProgress,
+  isFundedAccountPlan,
+  type FundedAccountPlan,
+} from "./lib/funded-accounts";
+import { PAPER_STRATEGIES, type PaperSignal, type PaperSignalStrategy } from "./lib/paper-signals";
 import type { LocalAnalysis } from "./lib/local-intelligence";
 import { parseCachedNews, type NewsArticle } from "./lib/news-cache";
 
@@ -72,6 +88,10 @@ type ScanData = {
 
 const EMPTY_SETUPS: Setup[] = [];
 const EMPTY_PAPER_SIGNALS: PaperSignal[] = [];
+const UNAVAILABLE_FUTURES = [
+  { label: "MNQ · CME feed needed", value: "cme:MNQ" },
+  { label: "NQ · CME feed needed", value: "cme:NQ" },
+] as const;
 
 const EMOTION_TAGS: EmotionTag[] = ["calm", "fomo", "fear", "revenge", "other"];
 
@@ -91,6 +111,13 @@ const fmt = (value?: number | null) =>
     : value.toLocaleString("en-US", {
         maximumFractionDigits: 4,
       });
+
+const formatMoney = (value: number) =>
+  value.toLocaleString("en-US", {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: 2,
+  });
 
 function formatTime(value?: number | null) {
   if (value == null || !Number.isFinite(value)) {
@@ -134,12 +161,28 @@ function ScannerRefreshStatus({
 }
 
 export default function Home() {
-  const [selectedMarket, setSelectedMarket] = useState("BTC-USD");
+  const [chartSource, setChartSource] = useState<"vest" | "coinbase" | "alpaca">("vest");
+  const [selectedMarket, setSelectedMarket] = useState("BTC-PERP");
+  const [selectedCoinbaseProduct, setSelectedCoinbaseProduct] =
+    useState<CoinbaseProduct>("BTC-USD");
+  const [selectedStockSymbol, setSelectedStockSymbol] =
+    useState<AlpacaStockSymbol>("AAPL");
   const [timeframe, setTimeframe] = useState<MarketTimeframeSeconds>(300);
+  const [fundedPlan, setFundedPlan] = useState<FundedAccountPlan>(
+    DEFAULT_FUNDED_ACCOUNT_PLAN
+  );
+  const [fundedPlanLoaded, setFundedPlanLoaded] = useState(false);
+  const [enabledStrategies, setEnabledStrategies] = useState<PaperSignalStrategy[]>(
+    () => PAPER_STRATEGIES.map((strategy) => strategy.id)
+  );
 
   const [scanData, setScanData] = useState<ScanData | null>(null);
   const [scanError, setScanError] = useState("");
   const [scanLoading, setScanLoading] = useState(true);
+  const [externalScanData, setExternalScanData] = useState<ScanData | null>(null);
+  const [externalScanError, setExternalScanError] = useState("");
+  const [externalScanLoading, setExternalScanLoading] = useState(false);
+  const externalScanCacheRef = useRef(new Map<string, ScanData>());
   const [scanCheckedAt, setScanCheckedAt] = useState<number | null>(null);
   const [scanNextAt, setScanNextAt] = useState<number | null>(null);
   const [scanIntervalSeconds, setScanIntervalSeconds] = useState(10);
@@ -172,16 +215,16 @@ export default function Home() {
   const [activeStrategies, setActiveStrategies] = useState<StrategyId[]>([]);
 
   const [watchlist, setWatchlist] = useState([
-    "BTC-USD",
-    "ETH-USD",
-    "SOL-USD",
+    "BTC-PERP",
+    "ETH-PERP",
+    "SOL-PERP",
   ]);
 
   const [newSymbol, setNewSymbol] = useState("");
   const [storageLoaded, setStorageLoaded] = useState(false);
 
   const [journal, setJournal] = useState<JournalTrade[]>([]);
-  const [tradeSymbol, setTradeSymbol] = useState("BTC-USD");
+  const [tradeSymbol, setTradeSymbol] = useState("BTC-PERP");
   const [tradeSide, setTradeSide] = useState<"LONG" | "SHORT">("LONG");
   const [tradeEntry, setTradeEntry] = useState("");
   const [tradeExit, setTradeExit] = useState("");
@@ -200,8 +243,74 @@ export default function Home() {
   const handlePaperSummaryUpdate = useCallback((summary: PaperChartSummary) => {
     setPaperSummary(summary);
   }, []);
+  const handleEnabledStrategiesChange = useCallback(
+    (strategies: PaperSignalStrategy[]) => setEnabledStrategies(strategies),
+    []
+  );
+
+  const fundedAccountKey = getFundedAccountKey(fundedPlan);
+  const currentPaperSummary = paperSummary?.accountKey === fundedAccountKey
+    ? paperSummary
+    : null;
+  const paperEquity = currentPaperSummary?.equity ?? fundedPlan.startingBalance;
+  const paperHighWatermark =
+    currentPaperSummary?.highWatermark ?? fundedPlan.startingBalance;
+  const accountProgress = getFundedAccountProgress(
+    fundedPlan,
+    paperEquity,
+    paperHighWatermark
+  );
+  const selectedChartMarket = chartSource === "vest"
+    ? selectedMarket
+    : chartSource === "coinbase"
+      ? selectedCoinbaseProduct
+      : selectedStockSymbol;
+
+  function handleChartMarketChange(value: string) {
+    if (isMarketProduct(value)) {
+      setChartSource("vest");
+      setSelectedMarket(value);
+    } else if (isCoinbaseProduct(value)) {
+      setChartSource("coinbase");
+      setSelectedCoinbaseProduct(value);
+    } else if (isAlpacaStockSymbol(value)) {
+      setChartSource("alpaca");
+      setSelectedStockSymbol(value);
+    } else {
+      console.error("Ignoring unsupported chart market selection:", value);
+    }
+  }
+
+  useEffect(() => {
+    try {
+      const savedPlan = localStorage.getItem("ma-funded-account-plan");
+      if (savedPlan) {
+        const parsed: unknown = JSON.parse(savedPlan);
+        if (isFundedAccountPlan(parsed)) {
+          setFundedPlan(parsed);
+        } else {
+          console.warn("Saved funded account plan was invalid and has been ignored.");
+        }
+      }
+    } catch (error) {
+      console.error("Could not restore the funded account plan:", error);
+    } finally {
+      setFundedPlanLoaded(true);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!fundedPlanLoaded) return;
+    try {
+      localStorage.setItem("ma-funded-account-plan", JSON.stringify(fundedPlan));
+    } catch (error) {
+      console.error("Could not save the funded account plan:", error);
+    }
+  }, [fundedPlan, fundedPlanLoaded]);
 
   const setups = scanData?.setups ?? EMPTY_SETUPS;
+  const coachScanData = chartSource === "vest" ? scanData : externalScanData;
+  const coachScanError = chartSource === "vest" ? scanError : externalScanError;
   const tradingProfile = buildTradingProfile(journal);
   const longSetup = setups.find((setup) => setup.direction === "LONG");
   const shortSetup = setups.find((setup) => setup.direction === "SHORT");
@@ -350,8 +459,66 @@ export default function Home() {
   }, [selectedMarket, timeframe]);
 
   useEffect(() => {
+    let active = true;
+    let timeout: number | null = null;
+    const refreshMilliseconds = 30_000;
+    const prewarm = chartSource === "vest";
+    const provider = chartSource === "vest" ? "coinbase" : chartSource;
+    const product = provider === "coinbase"
+      ? selectedCoinbaseProduct
+      : selectedStockSymbol;
+    const cacheKey = `${provider}:${product}:${timeframe}`;
+    const cachedData = externalScanCacheRef.current.get(cacheKey) ?? null;
+
+    if (prewarm && cachedData) return;
+
+    async function loadExternalIntelligence() {
+      try {
+        const response = await fetch(
+          `/api/scan?provider=${provider}&product=${encodeURIComponent(product)}&granularity=${timeframe}`,
+          { cache: "no-store" }
+        );
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.error || `${product} market intelligence unavailable.`);
+        }
+        if (!active) return;
+
+        const scan = data as ScanData;
+        externalScanCacheRef.current.set(cacheKey, scan);
+        if (!prewarm) {
+          setExternalScanData(scan);
+          setExternalScanError("");
+        }
+      } catch (error) {
+        if (!active || prewarm) return;
+        setExternalScanError(error instanceof Error
+          ? error.message
+          : `${product} market intelligence unavailable.`);
+      } finally {
+        if (active && !prewarm) {
+          setExternalScanLoading(false);
+          timeout = window.setTimeout(() => void loadExternalIntelligence(), refreshMilliseconds);
+        }
+      }
+    }
+
+    if (!prewarm) {
+      setExternalScanData(cachedData);
+      setExternalScanError("");
+      setExternalScanLoading(cachedData === null);
+    }
+    void loadExternalIntelligence();
+
+    return () => {
+      active = false;
+      if (timeout !== null) window.clearTimeout(timeout);
+    };
+  }, [chartSource, selectedCoinbaseProduct, selectedStockSymbol, timeframe]);
+
+  useEffect(() => {
     setMarketSnapshot(null);
-  }, [selectedMarket, timeframe]);
+  }, [chartSource, selectedMarket, timeframe]);
 
   // Keep external headlines on a slower cadence than the live market scan.
   useEffect(() => {
@@ -779,11 +946,11 @@ export default function Home() {
 
         <section className="metrics">
           <article className="panel metric">
-            <div className="metric-label">SELECTED MARKET</div>
+            <div className="metric-label">VEST PERP · SCANNER</div>
             <div className="metric-value">
               {selectedMarket.replace("-", "/")}
             </div>
-            <div className="metric-foot">Chart selection</div>
+            <div className="metric-foot">Paper-bot and scanner market</div>
           </article>
 
           <article className="panel metric">
@@ -819,13 +986,59 @@ export default function Home() {
           </article>
         </section>
 
-        <LiveMarketCoach
-          market={selectedMarket}
-          timeframe={timeframeLabel}
-          analysis={scanData?.analysis}
-          lastUpdated={scanData?.retrievedAt}
-          stale={Boolean(scanData?.stale)}
-          error={scanError}
+        <section className="metrics account-progress-metrics" aria-label="Selected funded account progress">
+          <article className="panel metric">
+            <div className="metric-label">SELECTED ACCOUNT</div>
+            <div className="metric-value">{formatMoney(fundedPlan.startingBalance)}</div>
+            <div className="metric-foot">
+              {fundedPlan.program === "evaluation" ? "Evaluation" : "Instant funded"}
+            </div>
+          </article>
+          <article className="panel metric">
+            <div className="metric-label">PAPER BOT EQUITY</div>
+            <div className="metric-value">{formatMoney(paperEquity)}</div>
+            <div className="metric-foot">Same selected account</div>
+          </article>
+          <article className="panel metric">
+            <div className="metric-label">
+              {fundedPlan.program === "evaluation" ? "PROFIT GOAL REMAINING" : "EVAL PROFIT GOAL"}
+            </div>
+            <div className="metric-value">
+              {accountProgress.profitRemaining === null
+                ? "—"
+                : formatMoney(accountProgress.profitRemaining)}
+            </div>
+            <div className="metric-foot">
+              {accountProgress.profitTarget === null
+                ? "Instant funded · no evaluation target"
+                : `${formatMoney(accountProgress.profitProgress)} / ${formatMoney(accountProgress.profitTarget)}`}
+            </div>
+          </article>
+          <article className="panel metric">
+            <div className="metric-label">DRAWDOWN ROOM REMAINING</div>
+            <div className="metric-value">
+              {formatMoney(accountProgress.drawdownRemaining)}
+            </div>
+            <div className="metric-foot">
+              {accountProgress.drawdownBreached
+                ? "Limit reached · paper bot stopped"
+                : `Floor ${formatMoney(accountProgress.drawdownFloor)}`}
+            </div>
+          </article>
+        </section>
+
+        <EvaluationStrategyPanel
+          plan={fundedPlan}
+          onPlanChange={setFundedPlan}
+          summary={paperSummary}
+          selectedStrategies={enabledStrategies}
+          onStrategyToggle={(strategy) =>
+            handleEnabledStrategiesChange(
+              enabledStrategies.includes(strategy)
+                ? enabledStrategies.filter((item) => item !== strategy)
+                : [...enabledStrategies, strategy]
+            )
+          }
         />
 
         <section className="content-grid">
@@ -833,29 +1046,87 @@ export default function Home() {
             <div className="panel-heading">
               <div>
                 <div className="eyebrow">LIVE MARKET INTELLIGENCE</div>
-                <h3>Professional candlestick chart</h3>
+                <h3>
+                  {chartSource === "vest"
+                    ? "Vest Markets Live"
+                    : chartSource === "coinbase"
+                      ? `Coinbase · ${selectedCoinbaseProduct.replace("-", "")}`
+                      : `Stocks · ${selectedStockSymbol}`}
+                </h3>
               </div>
-              <span className="feed-pill">COINBASE OHLCV</span>
+              <label className="chart-market-picker">
+                Market
+                <select
+                  aria-label="Select chart market"
+                  value={selectedChartMarket}
+                  onChange={(event) => handleChartMarketChange(event.target.value)}
+                >
+                  <optgroup label="Vest perpetuals">
+                    {MARKET_PRODUCTS.map((product) => (
+                      <option key={product} value={product}>{product}</option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Coinbase crypto spot">
+                    {COINBASE_PRODUCTS.map((product) => (
+                      <option key={product} value={product}>{product.replace("-", "")}</option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="Stocks · Alpaca IEX">
+                    {ALPACA_STOCK_SYMBOLS.map((symbol) => (
+                      <option key={symbol} value={symbol}>{symbol}</option>
+                    ))}
+                  </optgroup>
+                  <optgroup label="CME futures">
+                    {UNAVAILABLE_FUTURES.map((market) => (
+                      <option key={market.value} value={market.value} disabled>
+                        {market.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                </select>
+              </label>
             </div>
 
+            <LiveMarketCoach
+              market={chartSource === "vest"
+                ? selectedMarket
+                : chartSource === "coinbase"
+                  ? selectedCoinbaseProduct
+                  : selectedStockSymbol}
+              timeframe={timeframeLabel}
+              provider={chartSource === "vest"
+                ? "Vest Markets"
+                : chartSource === "coinbase"
+                  ? "Coinbase Exchange"
+                  : "Alpaca IEX"}
+              analysis={coachScanData?.analysis}
+              lastUpdated={coachScanData?.retrievedAt}
+              loading={chartSource !== "vest" && externalScanLoading}
+              stale={Boolean(coachScanData?.stale)}
+              error={coachScanError}
+            />
+
             <MarketChart
-              market={selectedMarket}
+              key={`${chartSource}:${selectedChartMarket}`}
+              provider={chartSource}
+              market={selectedChartMarket}
               timeframe={timeframe}
-              onMarketChange={setSelectedMarket}
               onTimeframeChange={setTimeframe}
-              setups={setups}
+              setups={coachScanData?.setups ?? EMPTY_SETUPS}
               onMarketUpdate={handleMarketUpdate}
               onVoiceMessage={(question) => sendMessage(question, true)}
               voiceBusy={sending}
-              paperSummary={paperSummary}
-              keyLevels={scanData?.analysis?.keyLevels}
-              coachAnalysis={scanData?.analysis}
+              paperSummary={chartSource === "vest" ? paperSummary : null}
+              keyLevels={coachScanData?.analysis?.keyLevels}
+              coachAnalysis={coachScanData?.analysis}
             />
 
             <p className="chart-note">
-              Chart and scanner use the same selected market and timeframe.
-              Scanner observations are analytical candidates, not guaranteed
-              entries.
+              {chartSource === "vest"
+                ? "Vest chart and scanner share the selected market and timeframe. Scanner observations are analytical candidates, not guaranteed entries."
+                : chartSource === "coinbase"
+                  ? `Coinbase ${selectedCoinbaseProduct} spot with live ticker updates and matching market intelligence. Paper trading remains on Vest perpetuals.`
+                  : `Alpaca IEX ${selectedStockSymbol} live trades and matching market intelligence. IEX has partial venue coverage; paper trading remains on Vest perpetuals.`}
             </p>
           </div>
 
@@ -1027,6 +1298,10 @@ export default function Home() {
         />
 
         <PaperTradingDesk
+          key={fundedAccountKey}
+          accountPlan={fundedPlan}
+          enabledStrategies={enabledStrategies}
+          onEnabledStrategiesChange={handleEnabledStrategiesChange}
           market={selectedMarket}
           snapshot={marketSnapshot}
           signals={scanData?.paperTrading?.strategySignals ?? EMPTY_PAPER_SIGNALS}
@@ -1460,7 +1735,7 @@ export default function Home() {
             <input
               value={newSymbol}
               onChange={(event) => setNewSymbol(event.target.value)}
-              placeholder="Add symbol, e.g. BTC-USD"
+              placeholder="Add symbol, e.g. BTC-PERP"
             />
 
             <button
@@ -1763,6 +2038,22 @@ export default function Home() {
         .feed-pill {
           padding: 7px 10px;
           font-size: 9px;
+        }
+
+        .chart-market-picker {
+          display: grid;
+          gap: 5px;
+          color: #91a4bd;
+          font-size: 10px;
+        }
+
+        .chart-market-picker select {
+          min-width: 190px;
+          background: #09121f;
+          color: #edf3ff;
+          border: 1px solid #2a4057;
+          padding: 9px;
+          border-radius: 7px;
         }
 
         .chart-note,

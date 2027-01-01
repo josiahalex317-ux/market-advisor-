@@ -9,7 +9,14 @@ import {
 } from "react";
 import type { MarketSnapshot } from "./MarketChart";
 import {
+  enforceMinimumRewardRisk,
+  PAPER_STRATEGIES,
+  type PaperSignal,
+  type PaperSignalStrategy,
+} from "../lib/paper-signals";
+import {
   createPaperAccount,
+  assessPaperSignal,
   getPersonalPaperSummary,
   getPaperDailyResults,
   getPaperEquity,
@@ -17,20 +24,16 @@ import {
   getPaperStrategyResults,
   isPaperAccount,
   PAPER_DAILY_RESULT_LIMIT,
-  PAPER_MAX_DRAWDOWN,
   PAPER_MAX_OPEN_POSITIONS,
-  PAPER_RISK_FRACTION,
+  PAPER_MIN_PROFIT_TARGET,
   PAPER_STARTING_BALANCE,
   updatePaperAccount,
   type PaperAccount,
   type PaperChartSummary,
   type PaperDirection,
 } from "../lib/paper-account";
-import type {
-  PaperSignal,
-  PaperSignalStrategy,
-} from "../lib/paper-signals";
 import type { JournalTrade } from "../lib/trading-profile";
+import { getFundedAccountKey, getMaxDrawdownAmount, type FundedAccountPlan } from "../lib/funded-accounts";
 
 type ManualTrade = {
   id: string;
@@ -47,6 +50,9 @@ type ManualTrade = {
 };
 
 type Props = {
+  accountPlan: FundedAccountPlan;
+  enabledStrategies: PaperSignalStrategy[];
+  onEnabledStrategiesChange: (strategies: PaperSignalStrategy[]) => void;
   market: string;
   snapshot: MarketSnapshot | null;
   signals: PaperSignal[];
@@ -55,15 +61,6 @@ type Props = {
   scannerStale: boolean;
   onSummaryChange: (summary: PaperChartSummary) => void;
 };
-
-const STRATEGIES: Array<{
-  id: PaperSignalStrategy;
-  label: string;
-}> = [
-  { id: "ema-pullback", label: "EMA pullback" },
-  { id: "liquidity-retest", label: "Liquidity retest" },
-  { id: "rsi-reversal", label: "RSI reversal" },
-];
 
 const formatMoney = (value: number) =>
   value.toLocaleString("en-US", {
@@ -104,6 +101,9 @@ function startOfLocalWeek(now: Date) {
 }
 
 export default function PaperTradingDesk({
+  accountPlan,
+  enabledStrategies,
+  onEnabledStrategiesChange,
   market,
   snapshot,
   signals,
@@ -112,13 +112,18 @@ export default function PaperTradingDesk({
   journalTrades,
   onSummaryChange,
 }: Props) {
-  const [account, setAccount] = useState<PaperAccount>(() => createPaperAccount());
-  const [manualTrades, setManualTrades] = useState<ManualTrade[]>([]);
-  const [enabledStrategies, setEnabledStrategies] = useState<PaperSignalStrategy[]>(
-    () => STRATEGIES.map((strategy) => strategy.id)
+  const accountKey = getFundedAccountKey(accountPlan);
+  const accountStorageKey = `ma-paper-account:${accountKey}`;
+  const profitTargetAmount = accountPlan.program === "evaluation"
+    ? accountPlan.startingBalance * accountPlan.profitTargetPercent / 100
+    : null;
+  const [account, setAccount] = useState<PaperAccount>(() =>
+    createPaperAccount(new Date().toISOString(), accountPlan.startingBalance)
   );
+  const [manualTrades, setManualTrades] = useState<ManualTrade[]>([]);
   const [autoTrading, setAutoTrading] = useState(true);
   const [storageReady, setStorageReady] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const accountRef = useRef(account);
   const [manualDirection, setManualDirection] = useState<PaperDirection>("LONG");
   const [manualQuantity, setManualQuantity] = useState("");
@@ -128,6 +133,10 @@ export default function PaperTradingDesk({
   const [manualNotes, setManualNotes] = useState("");
   const [manualTradeError, setManualTradeError] = useState("");
   const [now, setNow] = useState(() => Date.now());
+  const botSignals = useMemo(
+    () => enforceMinimumRewardRisk(signals, accountPlan.minimumRewardRisk),
+    [accountPlan.minimumRewardRisk, signals]
+  );
 
   useEffect(() => {
     const interval = window.setInterval(() => setNow(Date.now()), 10_000);
@@ -136,13 +145,16 @@ export default function PaperTradingDesk({
 
   useEffect(() => {
     try {
-      const savedAccount = localStorage.getItem("ma-paper-account");
+      const savedAccount = localStorage.getItem(accountStorageKey);
       if (savedAccount) {
         const parsed: unknown = JSON.parse(savedAccount);
-        if (isPaperAccount(parsed)) {
+        if (
+          isPaperAccount(parsed) &&
+          parsed.startingBalance === accountPlan.startingBalance
+        ) {
           setAccount(parsed);
         } else {
-          console.warn("Saved paper account was invalid and has been ignored.");
+          console.warn("Saved evaluation paper account was invalid and has been ignored.");
         }
       }
 
@@ -167,10 +179,10 @@ export default function PaperTradingDesk({
           if (
             Array.isArray(preferences.enabledStrategies) &&
             preferences.enabledStrategies.every((strategy) =>
-              STRATEGIES.some((item) => item.id === strategy)
+              PAPER_STRATEGIES.some((item) => item.id === strategy)
             )
           ) {
-            setEnabledStrategies(preferences.enabledStrategies);
+            onEnabledStrategiesChange(preferences.enabledStrategies);
           } else if (preferences.enabledStrategies !== undefined) {
             console.warn("Saved paper strategy preferences were invalid and have been ignored.");
           }
@@ -181,7 +193,7 @@ export default function PaperTradingDesk({
     } finally {
       setStorageReady(true);
     }
-  }, []);
+  }, [accountPlan.startingBalance, accountStorageKey, onEnabledStrategiesChange]);
 
   useEffect(() => {
     if (!storageReady) return;
@@ -192,10 +204,7 @@ export default function PaperTradingDesk({
     if (!storageReady) return;
     const saveAccount = () => {
       try {
-        localStorage.setItem(
-          "ma-paper-account",
-          JSON.stringify(accountRef.current)
-        );
+        localStorage.setItem(accountStorageKey, JSON.stringify(accountRef.current));
       } catch (error) {
         console.error("Could not save paper account:", error);
       }
@@ -205,7 +214,7 @@ export default function PaperTradingDesk({
       window.clearInterval(interval);
       saveAccount();
     };
-  }, [storageReady]);
+  }, [accountStorageKey, storageReady]);
 
   useEffect(() => {
     if (!storageReady) return;
@@ -235,7 +244,7 @@ export default function PaperTradingDesk({
       updatePaperAccount(current, {
         market,
         price: snapshot.price,
-        signals,
+        signals: botSignals,
         enabledStrategies,
         autoTrading,
         allowEntries:
@@ -243,15 +252,22 @@ export default function PaperTradingDesk({
           snapshot.feed === "live" &&
           scannerAvailable &&
           !scannerStale,
+        riskFraction: accountPlan.riskPerTradePercent / 100,
+        maxDrawdownAmount: getMaxDrawdownAmount(accountPlan),
+        drawdownMode: accountPlan.drawdownMode,
+        minimumRewardRisk: accountPlan.minimumRewardRisk,
+        profitTargetAmount,
       })
     );
   }, [
     autoTrading,
+    accountPlan,
+    profitTargetAmount,
     enabledStrategies,
     market,
     scannerAvailable,
     scannerStale,
-    signals,
+    botSignals,
     snapshot,
     storageReady,
   ]);
@@ -267,11 +283,16 @@ export default function PaperTradingDesk({
   const realizedPnl = account.closedTrades.reduce((sum, trade) => sum + trade.pnl, 0);
   const openPnl = getPaperOpenPnl(account);
   const equity = getPaperEquity(account);
+  const profitGoalReached =
+    profitTargetAmount !== null &&
+    equity >= accountPlan.startingBalance + profitTargetAmount;
   const openPositionOnOtherMarket = account.positions.some(
     (position) => position.market !== market
   );
   const paperBotActive =
     autoTrading &&
+    !account.drawdownBreached &&
+    !profitGoalReached &&
     !dailyResults.paused &&
     !openPositionOnOtherMarket &&
     scannerAvailable &&
@@ -280,7 +301,12 @@ export default function PaperTradingDesk({
     enabledStrategies.length > 0;
   const summary = useMemo<PaperChartSummary>(
     () => ({
+      accountKey,
+      startingBalance: account.startingBalance,
       equity,
+      highWatermark: account.highWatermark,
+      drawdownBreached: account.drawdownBreached,
+      profitGoalReached,
       cash: account.cash,
       realizedPnl,
       openPnl,
@@ -291,6 +317,11 @@ export default function PaperTradingDesk({
     }),
     [
       account.cash,
+      account.drawdownBreached,
+      account.highWatermark,
+      accountKey,
+      account.startingBalance,
+      profitGoalReached,
       account.positions.length,
       account.positions,
       autoTrading,
@@ -384,7 +415,11 @@ export default function PaperTradingDesk({
     account.highWatermark > 0
       ? Math.max(0, ((account.highWatermark - equity) / account.highWatermark) * 100)
       : 0;
-  const statusText = !autoTrading
+  const statusText = account.drawdownBreached
+    ? "Account drawdown breached · bot stopped"
+    : profitGoalReached
+    ? "Profit goal reached · new entries stopped"
+    : !autoTrading
     ? "Paper bot paused by you"
     : dailyResults.paused
       ? "Daily limit reached · resumes tomorrow"
@@ -397,13 +432,92 @@ export default function PaperTradingDesk({
             : snapshot?.feed !== "live"
               ? "Waiting for live quote"
               : "Paper bot active · live quote";
+  const nextCandidate = botSignals.find((signal) => {
+    if (!enabledStrategies.includes(signal.strategy)) return false;
+    const signalId = [
+      market,
+      signal.strategy,
+      signal.direction,
+      signal.signalCandleTime,
+    ].join(":");
+    return !account.processedSignalIds.includes(signalId);
+  });
+  const candidateStrategy = nextCandidate
+    ? PAPER_STRATEGIES.find((strategy) => strategy.id === nextCandidate.strategy)
+    : undefined;
+  const candidatePosition = nextCandidate
+    ? account.positions.find(
+        (position) =>
+          position.market === market &&
+          position.strategy === nextCandidate.strategy
+      )
+    : undefined;
+  const candidateAssessment = nextCandidate && snapshot?.market === market
+    ? candidatePosition
+      ? {
+          plan: null,
+          reason: "This strategy already has an open position in this market.",
+        }
+      : account.positions.length >= PAPER_MAX_OPEN_POSITIONS
+        ? {
+            plan: null,
+            reason: "The open-position limit is reached; the bot will wait for a slot.",
+          }
+        : assessPaperSignal(account, {
+            market,
+            price: snapshot.price,
+            signal: nextCandidate,
+            riskFraction: accountPlan.riskPerTradePercent / 100,
+            minimumRewardRisk: accountPlan.minimumRewardRisk,
+          })
+    : null;
+  const lastDecision = account.lastDecision;
+  const canMonitorOpenPositions =
+    !openPositionOnOtherMarket &&
+    snapshot?.feed === "live" &&
+    snapshot.market === market;
+  const pausedNextAction = account.positions.length
+    ? canMonitorOpenPositions
+      ? "Open trades remain monitored at their stop or target."
+      : "Open trades need a live quote on their market before automatic exits can be monitored."
+    : "No new entry will be opened until the blocker clears.";
+  const botNextAction = !paperBotActive
+    ? `${statusText}. ${pausedNextAction}`
+    : account.positions.length
+      ? `Monitor ${account.positions.length} open position${account.positions.length === 1 ? "" : "s"} and exit at its stop or target. New setups still need to pass the entry filters.`
+      : nextCandidate
+        ? candidateAssessment?.plan
+          ? `Evaluate ${nextCandidate.direction} ${candidateStrategy?.label ?? nextCandidate.strategy} at the live quote; the position is sized to the account risk cap.`
+          : candidateAssessment?.reason ?? "Waiting for a live quote to evaluate this candidate."
+      : lastDecision?.market === market && lastDecision.result === "skipped"
+        ? `Wait for the next completed-candle signal. The last setup was skipped: ${lastDecision.reason}`
+        : "Wait for the next completed-candle strategy signal; the bot does not chase intrabar moves.";
+  const botViewReason = nextCandidate
+    ? `${candidateStrategy?.entryRule ?? "Rule-based setup"} ${candidateAssessment?.reason ?? "Waiting for a live quote before checking risk and reward."}`
+    : account.positions.length
+      ? account.positions.map((position) => {
+          const strategy = PAPER_STRATEGIES.find(
+            (item) => item.id === position.strategy
+          );
+          return `${strategy?.label ?? position.strategy}: ${strategy?.exitRule ?? "Hold only until stop or target."}`;
+        }).join(" ")
+      : lastDecision
+        ? `Last decision · ${lastDecision.market} · ${lastDecision.result}: ${lastDecision.reason} Entry ${formatMoney(lastDecision.entryPrice)}, stop ${formatMoney(lastDecision.stopLoss)}, target ${formatMoney(lastDecision.targetPrice)}.`
+      : `The bot requires a live quote, a completed-candle setup, at least 1:${accountPlan.minimumRewardRisk} reward:risk, and a projected target of $${PAPER_MIN_PROFIT_TARGET} or more.`;
 
-  function toggleStrategy(strategy: PaperSignalStrategy) {
-    setEnabledStrategies((current) =>
-      current.includes(strategy)
-        ? current.filter((item) => item !== strategy)
-        : [...current, strategy]
-    );
+  function deleteSelectedAccountHistory() {
+    try {
+      localStorage.removeItem(accountStorageKey);
+      const freshAccount = createPaperAccount(
+        new Date().toISOString(),
+        accountPlan.startingBalance
+      );
+      accountRef.current = freshAccount;
+      setAccount(freshAccount);
+      setConfirmDelete(false);
+    } catch (error) {
+      console.error("Could not delete the selected paper account history:", error);
+    }
   }
 
   function saveManualTrade(event: FormEvent<HTMLFormElement>) {
@@ -466,12 +580,14 @@ export default function PaperTradingDesk({
     <section id="analytics" className="paper-desk panel">
       <div className="desk-heading">
         <div>
-          <div className="eyebrow">SIMULATION ONLY · TWO SEPARATE $10,000 ACCOUNTS</div>
-          <h3>Paper account &amp; performance</h3>
+          <div className="eyebrow">SIMULATION ONLY · SELECTED FUNDED ACCOUNT SIZE</div>
+          <h3>Evaluation paper account</h3>
           <p>
             Automated entries and exits use the enabled rule-based strategies,
             fresh scanner signals, and live chart quotes while this dashboard is
-            open. The account is saved in this browser; no real orders are sent.
+            open. Bot equity starts at {formatMoney(accountPlan.startingBalance)}
+            for this selected account. History is saved separately per size in
+            this browser; no real orders are sent.
           </p>
         </div>
         <div className={`bot-status ${paperBotActive ? "running" : "paused"}`}>
@@ -483,7 +599,7 @@ export default function PaperTradingDesk({
       <div className="account-metrics">
         <div><small>SIMULATED EQUITY</small><strong>{formatMoney(equity)}</strong></div>
         <div><small>AVAILABLE CASH</small><strong>{formatMoney(account.cash)}</strong></div>
-        <div><small>PERSONAL PAPER EQUITY</small><strong>{formatMoney(personalAccount.equity)}</strong></div>
+        <div><small>SEPARATE JOURNAL EQUITY</small><strong>{formatMoney(personalAccount.equity)}</strong></div>
         <div><small>PERSONAL MAX DRAWDOWN</small><strong>{personalAccount.maxDrawdownPct.toFixed(2)}%</strong></div>
         <div>
           <small>BOT REALIZED P&amp;L</small>
@@ -516,7 +632,7 @@ export default function PaperTradingDesk({
           </strong>
         </div>
         <div><small>OPEN POSITIONS</small><strong>{account.positions.length} / {PAPER_MAX_OPEN_POSITIONS}</strong></div>
-        <div><small>ACCOUNT CYCLES RESET</small><strong>{account.cycles.length}</strong></div>
+        <div><small>DRAWDOWN BREACHES</small><strong>{account.cycles.length}</strong></div>
       </div>
 
       <div className="equity-chart-panel">
@@ -566,25 +682,58 @@ export default function PaperTradingDesk({
           Auto paper-trade
         </label>
         <span className="control-help">
-          Risk capped at {(PAPER_RISK_FRACTION * 100).toFixed(0)}% per trade ·
-          pause after {PAPER_DAILY_RESULT_LIMIT} wins or losses · reset at{" "}
-          {(PAPER_MAX_DRAWDOWN * 100).toFixed(0)}% peak drawdown
+          Risk capped at {accountPlan.riskPerTradePercent}% per trade ·
+          minimum 1:{accountPlan.minimumRewardRisk} reward:risk · skip targets under{" "}
+          {formatMoney(PAPER_MIN_PROFIT_TARGET)} · pause after{" "}
+          {PAPER_DAILY_RESULT_LIMIT} wins or losses · stop at the selected
+          account&apos;s {formatMoney(getMaxDrawdownAmount(accountPlan))} drawdown floor
         </span>
       </div>
 
-      <div className="strategy-switches">
-        <strong>Strategies the bot may use</strong>
-        {STRATEGIES.map((strategy) => (
-          <label key={strategy.id}>
-            <input
-              type="checkbox"
-              checked={enabledStrategies.includes(strategy.id)}
-              onChange={() => toggleStrategy(strategy.id)}
-            />
-            {strategy.label}
-          </label>
-        ))}
-      </div>
+      <section className="bot-view" aria-label="Paper bot current decision">
+        <div className="subheading">
+          <h4>Bot&apos;s view · {market}</h4>
+          <span>Current action and decision rules</span>
+        </div>
+        <div className="bot-view-grid">
+          <article>
+            <small>NEXT ACTION</small>
+            <p>{botNextAction}</p>
+          </article>
+          <article>
+            <small>WHY / SETUP CHECK</small>
+            <p>{botViewReason}</p>
+            {nextCandidate && candidateAssessment?.plan && (
+              <div className="bot-candidate-metrics">
+                <span>Entry {formatMoney(snapshot?.price ?? nextCandidate.referencePrice)}</span>
+                <span>Stop {formatMoney(nextCandidate.stopLoss)}</span>
+                <span>Target {formatMoney(nextCandidate.targetPrice)}</span>
+                <strong>
+                  Risk {formatMoney(candidateAssessment.plan.riskDollars)} ·
+                  Reward {formatMoney(candidateAssessment.plan.rewardDollars)} ·
+                  {candidateAssessment.plan.rewardRisk.toFixed(2)}R
+                </strong>
+              </div>
+            )}
+            {!nextCandidate && lastDecision && (
+              <div className="bot-candidate-metrics">
+                <span>Last entry {formatMoney(lastDecision.entryPrice)}</span>
+                <span>Stop {formatMoney(lastDecision.stopLoss)}</span>
+                <span>Target {formatMoney(lastDecision.targetPrice)}</span>
+                {lastDecision.riskDollars !== null &&
+                  lastDecision.rewardDollars !== null &&
+                  lastDecision.rewardRisk !== null && (
+                    <strong>
+                      Risk {formatMoney(lastDecision.riskDollars)} ·
+                      Reward {formatMoney(lastDecision.rewardDollars)} ·
+                      {lastDecision.rewardRisk.toFixed(2)}R
+                    </strong>
+                  )}
+              </div>
+            )}
+          </article>
+        </div>
+      </section>
 
       {dailyResults.paused && (
         <div className="guardrail-notice">
@@ -600,10 +749,12 @@ export default function PaperTradingDesk({
           resume monitoring. New entries are paused in the meantime.
         </div>
       )}
-      {account.cycles.length > 0 && (
+      {account.drawdownBreached && (
         <div className="guardrail-notice">
-          A 50% peak-drawdown limit was reached. The account cycle was logged and
-          replenished with a fresh simulated {formatMoney(PAPER_STARTING_BALANCE)}.
+          This account&apos;s drawdown floor was breached. The paper bot is
+          stopped and will not reset or replenish the balance. Delete this
+          account&apos;s paper history below only if you want to start a fresh
+          simulation.
         </div>
       )}
 
@@ -621,6 +772,13 @@ export default function PaperTradingDesk({
                   (mark - position.entry) *
                   position.quantity *
                   (position.direction === "LONG" ? 1 : -1);
+                const riskDollars =
+                  Math.abs(position.entry - position.stopLoss) * position.quantity;
+                const rewardDollars =
+                  Math.abs(position.targetPrice - position.entry) * position.quantity;
+                const strategy = PAPER_STRATEGIES.find(
+                  (item) => item.id === position.strategy
+                );
                 return (
                   <article className="position-row" key={position.id}>
                     <strong className={position.direction === "LONG" ? "positive" : "negative"}>
@@ -634,6 +792,14 @@ export default function PaperTradingDesk({
                     <small>
                       Stop {formatMoney(position.stopLoss)} · Target{" "}
                       {formatMoney(position.targetPrice)}
+                    </small>
+                    <small>
+                      If stopped: −{formatMoney(riskDollars)} · At target: +
+                      {formatMoney(rewardDollars)} ·{" "}
+                      {riskDollars > 0 ? (rewardDollars / riskDollars).toFixed(2) : "—"}R
+                    </small>
+                    <small>
+                      Entry rule: {strategy?.entryRule ?? "Rule-based strategy signal."}
                     </small>
                     <strong className={pnl >= 0 ? "positive" : "negative"}>
                       {pnl >= 0 ? "+" : ""}{formatMoney(pnl)}
@@ -661,7 +827,7 @@ export default function PaperTradingDesk({
           </div>
           <div className="strategy-results">
             {weeklyStrategyResults.map((result) => {
-              const label = STRATEGIES.find((strategy) => strategy.id === result.strategy)?.label ?? result.strategy;
+              const label = PAPER_STRATEGIES.find((strategy) => strategy.id === result.strategy)?.label ?? result.strategy;
               return (
                 <div className="strategy-result" key={result.strategy}>
                   <span>{label}</span>
@@ -681,12 +847,12 @@ export default function PaperTradingDesk({
             <p className="weekly-insight">
               Highest net P&amp;L this week:{" "}
               <strong>
-                {STRATEGIES.find((item) => item.id === bestWeeklyStrategy.strategy)?.label}
+                {PAPER_STRATEGIES.find((item) => item.id === bestWeeklyStrategy.strategy)?.label}
               </strong>{" "}
               ({formatMoney(bestWeeklyStrategy.pnl)} across {bestWeeklyStrategy.trades}{" "}
               closed trades). Lowest:{" "}
               <strong>
-                {STRATEGIES.find((item) => item.id === weakestWeeklyStrategy?.strategy)?.label}
+                {PAPER_STRATEGIES.find((item) => item.id === weakestWeeklyStrategy?.strategy)?.label}
               </strong>{" "}
               ({formatMoney(weakestWeeklyStrategy?.pnl ?? 0)}). Historical results
               are descriptive, not a market prediction.
@@ -709,27 +875,37 @@ export default function PaperTradingDesk({
           <h4>Bot trade history</h4>
           <span>{account.closedTrades.length} closed · newest first</span>
         </div>
-        {account.closedTrades.slice(0, 30).map((trade) => (
-          <article className="history-row" key={trade.id}>
-            <div>
-              <strong className={trade.direction === "LONG" ? "positive" : "negative"}>
-                {trade.market} · {trade.direction} · {trade.strategy}
-              </strong>
+        {account.closedTrades.slice(0, 30).map((trade) => {
+          const strategy = PAPER_STRATEGIES.find(
+            (item) => item.id === trade.strategy
+          );
+          return (
+            <article className="history-row" key={trade.id}>
+              <div>
+                <strong className={trade.direction === "LONG" ? "positive" : "negative"}>
+                  {trade.market} · {trade.direction} · {strategy?.label ?? trade.strategy}
+                </strong>
+                <small>
+                  {new Date(trade.openedAt).toLocaleString()} →{" "}
+                  {new Date(trade.closedAt).toLocaleString()} ·{" "}
+                  {trade.closeReason.replace("-", " ")}
+                </small>
+                <small>Rule used: {strategy?.entryRule ?? "Rule-based strategy signal."}</small>
+              </div>
               <small>
-                {new Date(trade.openedAt).toLocaleString()} →{" "}
-                {new Date(trade.closedAt).toLocaleString()} ·{" "}
-                {trade.closeReason.replace("-", " ")}
+                {trade.quantity.toFixed(6)} units · {formatMoney(trade.entry)} →{" "}
+                {formatMoney(trade.exit)}
               </small>
-            </div>
-            <small>
-              {trade.quantity.toFixed(6)} units · {formatMoney(trade.entry)} →{" "}
-              {formatMoney(trade.exit)}
-            </small>
-            <strong className={trade.pnl >= 0 ? "positive" : "negative"}>
-              {trade.pnl >= 0 ? "+" : ""}{formatMoney(trade.pnl)}
-            </strong>
-          </article>
-        ))}
+              <small>
+                Planned risk {formatMoney(Math.abs(trade.entry - trade.stopLoss) * trade.quantity)} ·
+                planned reward {formatMoney(Math.abs(trade.targetPrice - trade.entry) * trade.quantity)}
+              </small>
+              <strong className={trade.pnl >= 0 ? "positive" : "negative"}>
+                {trade.pnl >= 0 ? "+" : ""}{formatMoney(trade.pnl)}
+              </strong>
+            </article>
+          );
+        })}
         {account.closedTrades.length === 0 && (
           <p className="empty-note">Closed bot trades and their simulated P&amp;L will appear here.</p>
         )}
@@ -737,8 +913,29 @@ export default function PaperTradingDesk({
 
       <div className="personal-book">
         <div className="subheading">
-          <h4>Personal paper account · {formatMoney(PAPER_STARTING_BALANCE)} start</h4>
+          <h4>Separate manual trade log</h4>
           <span>{formatMoney(personalAccount.equity)} current equity · {formatMoney(personalAccount.peakEquity)} peak · no leverage</span>
+        </div>
+
+        <div className="account-history-controls">
+          {confirmDelete ? (
+            <>
+              <span>
+                Permanently delete this selected account&apos;s paper trades,
+                balance and drawdown history?
+              </span>
+              <button type="button" onClick={deleteSelectedAccountHistory}>
+                Delete selected history
+              </button>
+              <button type="button" onClick={() => setConfirmDelete(false)}>
+                Cancel
+              </button>
+            </>
+          ) : (
+            <button type="button" onClick={() => setConfirmDelete(true)}>
+              Delete this account&apos;s paper history
+            </button>
+          )}
         </div>
         <form className="manual-trade-form" onSubmit={saveManualTrade}>
           <label>
@@ -830,21 +1027,21 @@ export default function PaperTradingDesk({
 
       <div className="cycle-history">
         <div className="subheading">
-          <h4>Account reset history</h4>
-          <span>Every 50% drawdown reset is recorded</span>
+          <h4>Drawdown events</h4>
+          <span>Breaches are recorded; balances are never replenished</span>
         </div>
         {account.cycles.map((cycle) => (
           <div className="cycle-row" key={cycle.id}>
             <span>Cycle {cycle.id.split("-")[0]} · {new Date(cycle.endedAt).toLocaleString()}</span>
             <span>{cycle.closedTradeCount} trades · peak {formatMoney(cycle.peakEquity)}</span>
             <strong className={cycle.netPnl >= 0 ? "positive" : "negative"}>
-              {cycle.netPnl >= 0 ? "+" : ""}{formatMoney(cycle.netPnl)} · reset at{" "}
+              {cycle.netPnl >= 0 ? "+" : ""}{formatMoney(cycle.netPnl)} · equity{" "}
               {formatMoney(cycle.endingEquity)}
             </strong>
           </div>
         ))}
         {account.cycles.length === 0 && (
-          <p className="empty-note">No drawdown reset has occurred.</p>
+          <p className="empty-note">No drawdown breach has occurred.</p>
         )}
       </div>
 
@@ -871,13 +1068,18 @@ export default function PaperTradingDesk({
         .equity-line.rising { stroke:#35c99a; }
         .equity-line.falling { stroke:#ef6b78; }
         .equity-chart-legend { display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; color:#8295ad; font-size:9px; }
-        .bot-controls,.strategy-switches { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin:12px 0; color:#aab9cc; font-size:10px; }
-        .auto-toggle,.strategy-switches label { display:flex; align-items:center; gap:6px; }
+        .bot-controls { display:flex; align-items:center; gap:12px; flex-wrap:wrap; margin:12px 0; color:#aab9cc; font-size:10px; }
+        .auto-toggle { display:flex; align-items:center; gap:6px; }
         .auto-toggle { color:#edf3ff; font-weight:700; }
-        .auto-toggle input,.strategy-switches input { accent-color:#35c99a; }
+        .auto-toggle input { accent-color:#35c99a; }
         .control-help { color:#8295ad; }
-        .strategy-switches { padding:11px 0; border-top:1px solid #1e2e41; border-bottom:1px solid #1e2e41; }
-        .strategy-switches > strong { color:#edf3ff; margin-right:4px; }
+        .bot-view { margin:12px 0; padding:11px; border:1px solid #2a4057; border-radius:8px; background:#0d1724; }
+        .bot-view-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+        .bot-view-grid article { min-width:0; padding:9px; border:1px solid #26394d; border-radius:6px; background:#101c2b; }
+        .bot-view-grid article > small { color:#78e5d8; font-size:8px; letter-spacing:.6px; }
+        .bot-view-grid p { margin:6px 0 0; color:#b9c6d6; font-size:10px; line-height:1.55; }
+        .bot-candidate-metrics { display:flex; flex-wrap:wrap; gap:5px 10px; margin-top:8px; color:#91a4bd; font-size:9px; }
+        .bot-candidate-metrics strong { flex-basis:100%; color:#78e5d8; font-size:9px; }
         .guardrail-notice { margin:10px 0; padding:10px 12px; border:1px solid #74543b; border-radius:7px; background:#231c17; color:#e5bc93; font-size:10px; line-height:1.5; }
         .account-columns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:22px; margin-top:17px; }
         .subheading { display:flex; align-items:center; justify-content:space-between; gap:10px; margin:0 0 10px; }
@@ -917,8 +1119,10 @@ export default function PaperTradingDesk({
         .journal-trade-tag { color:#71849e; font-size:9px; text-align:right; }
         .cycle-row { grid-template-columns:repeat(3,minmax(0,1fr)); color:#aab9cc; font-size:9px; }
         .cycle-row strong { text-align:right; }
+        .account-history-controls { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin-top:12px; color:#cfad77; font-size:10px; }
+        .account-history-controls button { border:1px solid #76513b; border-radius:7px; background:#271d19; color:#efba93; padding:8px 10px; font-size:10px; }
         @media(max-width:900px) { .account-metrics { grid-template-columns:repeat(3,minmax(0,1fr)); } .account-columns { grid-template-columns:1fr; } }
-        @media(max-width:580px) { .account-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); } .manual-trade-form { grid-template-columns:repeat(2,minmax(0,1fr)); } .manual-book-row,.history-row { grid-template-columns:minmax(0,1fr) auto; } .manual-book-row .remove-trade { grid-column:2; justify-self:end; } .history-row > small { grid-column:1/-1; } .history-row > strong { grid-column:2; grid-row:1; } .cycle-row { grid-template-columns:1fr; } .cycle-row strong { text-align:left; } }
+        @media(max-width:580px) { .account-metrics { grid-template-columns:repeat(2,minmax(0,1fr)); } .bot-view-grid { grid-template-columns:1fr; } .manual-trade-form { grid-template-columns:repeat(2,minmax(0,1fr)); } .manual-book-row,.history-row { grid-template-columns:minmax(0,1fr) auto; } .manual-book-row .remove-trade { grid-column:2; justify-self:end; } .history-row > small { grid-column:1/-1; } .history-row > strong { grid-column:2; grid-row:1; } .cycle-row { grid-template-columns:1fr; } .cycle-row strong { text-align:left; } }
       `}</style>
     </section>
   );

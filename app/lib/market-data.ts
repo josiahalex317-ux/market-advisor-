@@ -8,18 +8,30 @@ export type Candle = {
 };
 
 export const MARKET_PRODUCTS = [
+  "BTC-PERP",
+  "ETH-PERP",
+  "SOL-PERP",
+  "HYPE-PERP",
+  "ZEC-PERP",
+] as const;
+
+export type MarketProduct = (typeof MARKET_PRODUCTS)[number];
+
+export const COINBASE_PRODUCTS = [
   "BTC-USD",
   "ETH-USD",
   "SOL-USD",
   "XRP-USD",
-  "LTC-USD",
   "DOGE-USD",
   "ADA-USD",
-  "AVAX-USD",
   "LINK-USD",
+  "AVAX-USD",
+  "LTC-USD",
+  "BCH-USD",
+  "DOT-USD",
 ] as const;
 
-export type MarketProduct = (typeof MARKET_PRODUCTS)[number];
+export type CoinbaseProduct = (typeof COINBASE_PRODUCTS)[number];
 
 export const MARKET_TIMEFRAMES = [
   { label: "1m", seconds: 60 },
@@ -40,8 +52,69 @@ export function isMarketProduct(value: string): value is MarketProduct {
   return MARKET_PRODUCTS.some((product) => product === value);
 }
 
+export function isCoinbaseProduct(value: string): value is CoinbaseProduct {
+  return COINBASE_PRODUCTS.some((product) => product === value);
+}
+
+export const ALPACA_STOCK_SYMBOLS = ["AAPL", "MSFT", "NVDA", "TSLA"] as const;
+export type AlpacaStockSymbol = (typeof ALPACA_STOCK_SYMBOLS)[number];
+
+export function isAlpacaStockSymbol(value: string): value is AlpacaStockSymbol {
+  return ALPACA_STOCK_SYMBOLS.some((symbol) => symbol === value);
+}
+
 export function getMarketTimeframe(value: number) {
   return MARKET_TIMEFRAMES.find((timeframe) => timeframe.seconds === value);
+}
+
+export function getVestMarketInterval(
+  timeframeSeconds: MarketTimeframeSeconds
+) {
+  const intervals: Record<MarketTimeframeSeconds, string> = {
+    60: "1m",
+    300: "5m",
+    900: "15m",
+    1800: "30m",
+    3600: "1h",
+    14400: "4h",
+    21600: "6h",
+    86400: "1d",
+    604800: "1w",
+  };
+
+  return intervals[timeframeSeconds];
+}
+
+export function parseVestKline(row: unknown): Candle | null {
+  if (!Array.isArray(row) || row.length < 6) return null;
+
+  const [timeMs, rawOpen, rawHigh, rawLow, rawClose, rawVolume] = row;
+  const values = [timeMs, rawOpen, rawHigh, rawLow, rawClose, rawVolume].map(Number);
+  const [timestamp, open, high, low, close, volume] = values;
+
+  if (
+    !values.every(Number.isFinite) ||
+    !Number.isSafeInteger(timestamp) ||
+    timestamp < 1_000_000_000_000 ||
+    open <= 0 ||
+    high < low ||
+    open < low ||
+    open > high ||
+    close < low ||
+    close > high ||
+    volume < 0
+  ) {
+    return null;
+  }
+
+  return {
+    time: Math.floor(timestamp / 1000),
+    open,
+    high,
+    low,
+    close,
+    volume,
+  };
 }
 
 export function getCandleBucketStart(

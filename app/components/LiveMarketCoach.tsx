@@ -6,8 +6,10 @@ import type { LocalAnalysis } from "../lib/local-intelligence";
 type Props = {
   market: string;
   timeframe: string;
+  provider?: "Vest Markets" | "Coinbase Exchange" | "Alpaca IEX";
   analysis?: LocalAnalysis;
   lastUpdated?: string;
+  loading?: boolean;
   stale: boolean;
   error?: string;
 };
@@ -34,8 +36,10 @@ function eventMessage(market: string, timeframe: string, event: LocalAnalysis["e
 export default function LiveMarketCoach({
   market,
   timeframe,
+  provider = "Vest Markets",
   analysis,
   lastUpdated,
+  loading = false,
   stale,
   error,
 }: Props) {
@@ -86,10 +90,12 @@ export default function LiveMarketCoach({
     ? analysis
       ? "UNAVAILABLE · last successful scan retained"
       : "UNAVAILABLE · no scan for this selection"
+    : loading
+    ? `${provider.toUpperCase()} · SCANNING`
     : stale
     ? "STALE · scanner candles are old"
     : analysis
-    ? "DELAYED · Coinbase OHLCV scan"
+    ? `${provider.toUpperCase()} · OHLCV scan`
     : "WAITING FOR DATA";
   const statusClass = error || stale ? "status-warning" : "status-connected";
   const supportResistance = useMemo(() => [
@@ -107,7 +113,7 @@ export default function LiveMarketCoach({
   }
 
   return (
-    <section id="coach" className="live-coach panel" aria-live="polite">
+    <section id="coach" className="live-coach" aria-live="polite">
       <div className="coach-heading">
         <div>
           <div className="eyebrow">MARKET ADVISOR — LIVE COACH</div>
@@ -120,6 +126,7 @@ export default function LiveMarketCoach({
         <div>
           <small>CURRENT DIRECTION</small>
           <strong>{analysis?.direction ?? "Unavailable"}</strong>
+          <span>Last confirmed close: {price(analysis?.indicators.close)}</span>
           <span>
             Higher timeframe: {analysis?.multiTimeframe.higherTimeframeDirection ?? "Unavailable"}
             {analysis?.multiTimeframe.conflicting ? " · conflicts with entry timeframe" : ""}
@@ -274,11 +281,15 @@ export default function LiveMarketCoach({
         ))}
       </div>
       <small className="coach-provider-note">
-        Data provider supports the listed Coinbase crypto pairs. NAS100, US30, and forex are unavailable until a validated market-data source is connected.
+        {provider === "Coinbase Exchange"
+          ? `Coinbase ${market} spot · analysis uses confirmed candles; the chart also shows live ticker updates.`
+          : provider === "Alpaca IEX"
+            ? `Alpaca IEX · live stock trades with confirmed-candle analysis; IEX is not consolidated SIP coverage.`
+            : "Vest Markets perpetual · scanner and paper-trading signals use this selected market."}
       </small>
 
       <style jsx>{`
-        .live-coach { margin: 14px 0 18px; padding: 16px; }
+        .live-coach { margin: 14px 0 18px; padding: 14px 0; border-top:1px solid #23354a; border-bottom:1px solid #23354a; }
         .coach-heading { display:flex; justify-content:space-between; align-items:flex-start; gap:12px; }
         .coach-heading h3 { margin:5px 0 0; color:#e6edf7; font-size:17px; }
         .coach-status { border-radius:20px; padding:6px 9px; font-size:9px; font-weight:800; letter-spacing:.4px; }

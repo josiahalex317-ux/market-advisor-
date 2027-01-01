@@ -1,8 +1,13 @@
 import {
+  COINBASE_PRODUCTS,
+  isCoinbaseProduct,
   type Candle,
-  type MarketProduct,
+  type CoinbaseProduct,
   type MarketTimeframeSeconds,
-} from "../market-data";
+} from "../market-data.ts";
+
+export { COINBASE_PRODUCTS, isCoinbaseProduct };
+export type { CoinbaseProduct };
 
 const COINBASE_GRANULARITY_BY_TIMEFRAME: Record<MarketTimeframeSeconds, number> = {
   60: 60,
@@ -61,7 +66,7 @@ function parseCoinbaseRow(row: unknown): Candle | null {
 }
 
 export async function fetchCoinbaseCandles(
-  product: MarketProduct,
+  product: CoinbaseProduct,
   timeframeSeconds: MarketTimeframeSeconds
 ): Promise<Candle[]> {
   const granularity = getCoinbaseGranularity(timeframeSeconds);
@@ -88,7 +93,7 @@ export async function fetchCoinbaseCandles(
 }
 
 async function fetchCoinbasePayload(
-  product: MarketProduct,
+  product: CoinbaseProduct,
   granularity: number
 ): Promise<Candle[]> {
   const query = new URLSearchParams({ granularity: String(granularity) });

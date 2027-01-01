@@ -1,13 +1,22 @@
-import type { PaperSignal, PaperSignalStrategy } from "./paper-signals";
+import {
+  PAPER_SIGNAL_REWARD_RISK,
+  type PaperSignal,
+  type PaperSignalStrategy,
+} from "./paper-signals.ts";
 
 export const PAPER_STARTING_BALANCE = 10_000;
 export const PAPER_RISK_FRACTION = 0.01;
 export const PAPER_MAX_OPEN_POSITIONS = 3;
 export const PAPER_DAILY_RESULT_LIMIT = 2;
 export const PAPER_MAX_DRAWDOWN = 0.5;
+export const PAPER_MIN_PROFIT_TARGET = 10;
 
 export type PaperDirection = "LONG" | "SHORT";
-export type PaperCloseReason = "stop-loss" | "take-profit" | "drawdown-reset";
+export type PaperCloseReason =
+  | "stop-loss"
+  | "take-profit"
+  | "drawdown-reset"
+  | "max-drawdown";
 
 export type PaperPosition = {
   id: string;
@@ -38,7 +47,7 @@ export type PaperAccountCycle = {
   netPnl: number;
   peakEquity: number;
   closedTradeCount: number;
-  reason: "50% drawdown";
+  reason: "50% drawdown" | "max drawdown limit";
 };
 
 export type PaperEquityPoint = {
@@ -46,7 +55,24 @@ export type PaperEquityPoint = {
   equity: number;
 };
 
+export type PaperBotDecision = {
+  signalId: string;
+  at: string;
+  market: string;
+  strategy: PaperSignalStrategy;
+  direction: PaperDirection;
+  result: "entered" | "skipped";
+  reason: string;
+  entryPrice: number;
+  stopLoss: number;
+  targetPrice: number;
+  riskDollars: number | null;
+  rewardDollars: number | null;
+  rewardRisk: number | null;
+};
+
 export type PaperAccount = {
+  startingBalance: number;
   cash: number;
   positions: PaperPosition[];
   closedTrades: ClosedPaperPosition[];
@@ -55,8 +81,10 @@ export type PaperAccount = {
   markPrices: Record<string, number>;
   equityHistory: PaperEquityPoint[];
   highWatermark: number;
+  drawdownBreached: boolean;
   cycleNumber: number;
   cycleStartedAt: string;
+  lastDecision?: PaperBotDecision | null;
 };
 
 export type PaperDailyResults = {
@@ -74,7 +102,12 @@ export type PaperStrategyResult = {
 };
 
 export type PaperChartSummary = {
+  accountKey: string;
+  startingBalance: number;
   equity: number;
+  highWatermark: number;
+  drawdownBreached: boolean;
+  profitGoalReached: boolean;
   cash: number;
   realizedPnl: number;
   openPnl: number;
@@ -132,18 +165,24 @@ export function getPersonalPaperSummary(
   };
 }
 
-export function createPaperAccount(now = new Date().toISOString()): PaperAccount {
+export function createPaperAccount(
+  now = new Date().toISOString(),
+  startingBalance = PAPER_STARTING_BALANCE
+): PaperAccount {
   return {
-    cash: PAPER_STARTING_BALANCE,
+    startingBalance,
+    cash: startingBalance,
     positions: [],
     closedTrades: [],
     cycles: [],
     processedSignalIds: [],
     markPrices: {},
-    equityHistory: [{ at: now, equity: PAPER_STARTING_BALANCE }],
-    highWatermark: PAPER_STARTING_BALANCE,
+    equityHistory: [{ at: now, equity: startingBalance }],
+    highWatermark: startingBalance,
+    drawdownBreached: false,
     cycleNumber: 1,
     cycleStartedAt: now,
+    lastDecision: null,
   };
 }
 
@@ -257,6 +296,88 @@ function validSignalForPrice(signal: PaperSignal, price: number) {
   );
 }
 
+export type PaperTradePlan = {
+  quantity: number;
+  riskDollars: number;
+  rewardDollars: number;
+  rewardRisk: number;
+};
+
+export function assessPaperSignal(
+  account: PaperAccount,
+  input: {
+    market: string;
+    price: number;
+    signal: PaperSignal;
+    riskFraction?: number;
+    minimumRewardRisk?: number;
+  }
+): { plan: PaperTradePlan | null; reason: string } {
+  const { price, signal } = input;
+  if (!validSignalForPrice(signal, price)) {
+    return {
+      plan: null,
+      reason: "Live price has invalidated the entry, stop, or target.",
+    };
+  }
+
+  const riskPerUnit = Math.abs(price - signal.stopLoss);
+  const rewardPerUnit = signal.direction === "LONG"
+    ? signal.targetPrice - price
+    : price - signal.targetPrice;
+  const rewardRisk = rewardPerUnit / riskPerUnit;
+  const configuredMinimum = Number.isFinite(input.minimumRewardRisk)
+    ? input.minimumRewardRisk ?? PAPER_SIGNAL_REWARD_RISK
+    : PAPER_SIGNAL_REWARD_RISK;
+  const minimumRewardRisk = Math.max(
+    PAPER_SIGNAL_REWARD_RISK,
+    configuredMinimum
+  );
+  if (rewardRisk + 1e-8 < minimumRewardRisk) {
+    return {
+      plan: null,
+      reason: `Target is ${rewardRisk.toFixed(2)}R; the bot requires at least ${minimumRewardRisk}R.`,
+    };
+  }
+
+  const riskFraction = input.riskFraction ?? PAPER_RISK_FRACTION;
+  if (!Number.isFinite(riskFraction) || riskFraction <= 0) {
+    return { plan: null, reason: "Configured risk per trade is invalid." };
+  }
+  const equity = getPaperEquity(account);
+  if (!Number.isFinite(equity) || equity <= 0) {
+    return { plan: null, reason: "Account equity is not positive." };
+  }
+
+  const riskBudget = equity * riskFraction;
+  const quantity = Math.min(
+    riskBudget / riskPerUnit,
+    equity / PAPER_MAX_OPEN_POSITIONS / price,
+    account.cash / price
+  );
+  if (!Number.isFinite(quantity) || quantity <= 0) {
+    return { plan: null, reason: "Available account cash cannot support this entry." };
+  }
+
+  const riskDollars = quantity * riskPerUnit;
+  const rewardDollars = quantity * rewardPerUnit;
+  if (rewardDollars + 1e-8 < PAPER_MIN_PROFIT_TARGET) {
+    return {
+      plan: null,
+      reason: `Projected profit is ${rewardDollars.toFixed(2)}; the bot skips targets below $${PAPER_MIN_PROFIT_TARGET}.`,
+    };
+  }
+
+  return {
+    plan: { quantity, riskDollars, rewardDollars, rewardRisk },
+    reason: `Passes the ${minimumRewardRisk}R filter with ${formatPaperMoney(riskDollars)} risk and ${formatPaperMoney(rewardDollars)} planned reward.`,
+  };
+}
+
+function formatPaperMoney(value: number) {
+  return `$${value.toFixed(2)}`;
+}
+
 export function updatePaperAccount(
   previous: PaperAccount,
   input: {
@@ -266,6 +387,11 @@ export function updatePaperAccount(
     enabledStrategies: PaperSignalStrategy[];
     autoTrading: boolean;
     allowEntries: boolean;
+    riskFraction?: number;
+    maxDrawdownAmount?: number;
+    drawdownMode?: "static" | "trailing";
+    minimumRewardRisk?: number;
+    profitTargetAmount?: number | null;
     now?: Date;
   }
 ): PaperAccount {
@@ -302,13 +428,79 @@ export function updatePaperAccount(
     }
   }
 
+  const maxDrawdownAmount =
+    input.maxDrawdownAmount ??
+    account.startingBalance * PAPER_MAX_DRAWDOWN;
+  const drawdownFloor = () =>
+    input.drawdownMode === "static"
+      ? account.startingBalance - maxDrawdownAmount
+      : account.highWatermark - maxDrawdownAmount;
+  const registerDrawdownBreach = () => {
+    if (account.drawdownBreached || getPaperEquity(account) > drawdownFloor()) {
+      return false;
+    }
+
+    for (const position of [...account.positions]) {
+      closePosition(
+        account,
+        position,
+        account.markPrices[position.market] ?? position.entry,
+        "max-drawdown",
+        nowIso
+      );
+    }
+    account.drawdownBreached = true;
+    const endingEquity = getPaperEquity(account);
+    account.cycles.push({
+      id: `${account.cycleNumber}-${now.getTime()}`,
+      startedAt: account.cycleStartedAt,
+      endedAt: nowIso,
+      endingEquity,
+      netPnl: endingEquity - account.startingBalance,
+      peakEquity: account.highWatermark,
+      closedTradeCount: account.closedTrades.filter(
+        (trade) => trade.cycleNumber === account.cycleNumber
+      ).length,
+      reason: "max drawdown limit",
+    });
+    return true;
+  };
+
+  account.highWatermark = Math.max(account.highWatermark, getPaperEquity(account));
+  registerDrawdownBreach();
   const dailyResults = getPaperDailyResults(account.closedTrades, now);
   const canMonitorEveryOpenPosition = account.positions.every(
     (position) => position.market === input.market
   );
+  const recordDecision = (
+    signal: PaperSignal,
+    signalId: string,
+    result: PaperBotDecision["result"],
+    reason: string,
+    plan: PaperTradePlan | null = null
+  ) => {
+    account.lastDecision = {
+      signalId,
+      at: nowIso,
+      market: input.market,
+      strategy: signal.strategy,
+      direction: signal.direction,
+      result,
+      reason,
+      entryPrice: input.price,
+      stopLoss: signal.stopLoss,
+      targetPrice: signal.targetPrice,
+      riskDollars: plan?.riskDollars ?? null,
+      rewardDollars: plan?.rewardDollars ?? null,
+      rewardRisk: plan?.rewardRisk ?? null,
+    };
+  };
   if (
     input.autoTrading &&
     input.allowEntries &&
+    !account.drawdownBreached &&
+    (input.profitTargetAmount == null ||
+      getPaperEquity(account) < account.startingBalance + input.profitTargetAmount) &&
     !dailyResults.paused &&
     canMonitorEveryOpenPosition
   ) {
@@ -322,9 +514,14 @@ export function updatePaperAccount(
       if (account.processedSignalIds.includes(signalId)) continue;
 
       account.processedSignalIds.push(signalId);
-      if (!input.enabledStrategies.includes(signal.strategy)) continue;
-      if (account.positions.length >= PAPER_MAX_OPEN_POSITIONS) continue;
-      if (!validSignalForPrice(signal, input.price)) continue;
+      if (!input.enabledStrategies.includes(signal.strategy)) {
+        recordDecision(signal, signalId, "skipped", "This strategy is disabled.");
+        continue;
+      }
+      if (account.positions.length >= PAPER_MAX_OPEN_POSITIONS) {
+        recordDecision(signal, signalId, "skipped", "The open-position limit is reached.");
+        continue;
+      }
       if (
         account.positions.some(
           (position) =>
@@ -332,18 +529,26 @@ export function updatePaperAccount(
             position.strategy === signal.strategy
         )
       ) {
+        recordDecision(
+          signal,
+          signalId,
+          "skipped",
+          "This strategy already has an open position in this market."
+        );
         continue;
       }
 
-      const equity = getPaperEquity(account);
-      const riskPerUnit = Math.abs(input.price - signal.stopLoss);
-      const riskBudget = equity * PAPER_RISK_FRACTION;
-      const quantity = Math.min(
-        riskBudget / riskPerUnit,
-        equity / PAPER_MAX_OPEN_POSITIONS / input.price,
-        account.cash / input.price
-      );
-      if (!Number.isFinite(quantity) || quantity <= 0) continue;
+      const assessment = assessPaperSignal(account, {
+        market: input.market,
+        price: input.price,
+        signal,
+        riskFraction: input.riskFraction,
+        minimumRewardRisk: input.minimumRewardRisk,
+      });
+      if (!assessment.plan) {
+        recordDecision(signal, signalId, "skipped", assessment.reason);
+        continue;
+      }
 
       const position: PaperPosition = {
         id: signalId,
@@ -354,62 +559,36 @@ export function updatePaperAccount(
         entry: input.price,
         stopLoss: signal.stopLoss,
         targetPrice: signal.targetPrice,
-        quantity,
+        quantity: assessment.plan.quantity,
         openedAt: nowIso,
         cycleNumber: account.cycleNumber,
       };
       account.cash -= position.entry * position.quantity;
       account.positions.push(position);
-    }
-  }
-
-  const equity = getPaperEquity(account);
-  account.highWatermark = Math.max(account.highWatermark, equity);
-  let resetEquity: number | null = null;
-  if (equity <= account.highWatermark * (1 - PAPER_MAX_DRAWDOWN)) {
-    const positionsBeforeReset = [...account.positions];
-    for (const position of positionsBeforeReset) {
-      closePosition(
-        account,
-        position,
-        account.markPrices[position.market] ?? position.entry,
-        "drawdown-reset",
-        nowIso
+      recordDecision(
+        signal,
+        signalId,
+        "entered",
+        assessment.reason,
+        assessment.plan
       );
     }
-
-    const endingEquity = account.cash;
-    account.equityHistory.push({ at: nowIso, equity: endingEquity });
-    resetEquity = PAPER_STARTING_BALANCE;
-    account.cycles.push({
-      id: `${account.cycleNumber}-${now.getTime()}`,
-      startedAt: account.cycleStartedAt,
-      endedAt: nowIso,
-      endingEquity,
-      netPnl: endingEquity - PAPER_STARTING_BALANCE,
-      peakEquity: account.highWatermark,
-      closedTradeCount: account.closedTrades.filter(
-        (trade) => trade.cycleNumber === account.cycleNumber
-      ).length,
-      reason: "50% drawdown",
-    });
-    account.cash = PAPER_STARTING_BALANCE;
-    account.highWatermark = PAPER_STARTING_BALANCE;
-    account.cycleNumber += 1;
-    account.cycleStartedAt = nowIso;
   }
+
+  account.highWatermark = Math.max(account.highWatermark, getPaperEquity(account));
+  registerDrawdownBreach();
 
   const stateChanged =
     account.positions.length !== previous.positions.length ||
     account.closedTrades.length !== previous.closedTrades.length ||
-    account.cycles.length !== previous.cycles.length;
+    account.cycles.length !== previous.cycles.length ||
+    account.lastDecision?.signalId !== previous.lastDecision?.signalId ||
+    account.lastDecision?.reason !== previous.lastDecision?.reason;
   const lastEquityPoint = account.equityHistory.at(-1);
   const sampleDue =
     !lastEquityPoint ||
     now.getTime() - Date.parse(lastEquityPoint.at) >= 5 * 60 * 1000;
-  if (resetEquity !== null) {
-    account.equityHistory.push({ at: nowIso, equity: resetEquity });
-  } else if (stateChanged || sampleDue) {
+  if (stateChanged || sampleDue) {
     account.equityHistory.push({
       at: nowIso,
       equity: getPaperEquity(account),
@@ -461,11 +640,45 @@ export function isPaperAccount(value: unknown): value is PaperAccount {
       Number.isFinite(trade.pnl) &&
       (trade.closeReason === "stop-loss" ||
         trade.closeReason === "take-profit" ||
+        trade.closeReason === "max-drawdown" ||
         trade.closeReason === "drawdown-reset")
+    );
+  };
+  const isDecision = (candidate: unknown): candidate is PaperBotDecision => {
+    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+      return false;
+    }
+    const decision = candidate as Record<string, unknown>;
+    const isOptionalMoney = (value: unknown) =>
+      value === null ||
+      (typeof value === "number" && Number.isFinite(value));
+    return (
+      typeof decision.signalId === "string" &&
+      typeof decision.at === "string" &&
+      Number.isFinite(Date.parse(decision.at)) &&
+      typeof decision.market === "string" &&
+      (decision.strategy === "ema-pullback" ||
+        decision.strategy === "liquidity-retest" ||
+        decision.strategy === "rsi-reversal") &&
+      (decision.direction === "LONG" || decision.direction === "SHORT") &&
+      (decision.result === "entered" || decision.result === "skipped") &&
+      typeof decision.reason === "string" &&
+      typeof decision.entryPrice === "number" &&
+      Number.isFinite(decision.entryPrice) &&
+      typeof decision.stopLoss === "number" &&
+      Number.isFinite(decision.stopLoss) &&
+      typeof decision.targetPrice === "number" &&
+      Number.isFinite(decision.targetPrice) &&
+      isOptionalMoney(decision.riskDollars) &&
+      isOptionalMoney(decision.rewardDollars) &&
+      isOptionalMoney(decision.rewardRisk)
     );
   };
 
   return (
+    typeof account.startingBalance === "number" &&
+    Number.isFinite(account.startingBalance) &&
+    account.startingBalance > 0 &&
     typeof account.cash === "number" &&
     Number.isFinite(account.cash) &&
     Array.isArray(account.positions) &&
@@ -489,7 +702,8 @@ export function isPaperAccount(value: unknown): value is PaperAccount {
         typeof item.peakEquity === "number" &&
         Number.isFinite(item.peakEquity) &&
         typeof item.closedTradeCount === "number" &&
-        item.reason === "50% drawdown"
+        (item.reason === "50% drawdown" ||
+          item.reason === "max drawdown limit")
       );
     }) &&
     Array.isArray(account.processedSignalIds) &&
@@ -515,9 +729,13 @@ export function isPaperAccount(value: unknown): value is PaperAccount {
     }) &&
     typeof account.highWatermark === "number" &&
     Number.isFinite(account.highWatermark) &&
+    typeof account.drawdownBreached === "boolean" &&
     typeof account.cycleNumber === "number" &&
     Number.isInteger(account.cycleNumber) &&
     account.cycleNumber > 0 &&
-    typeof account.cycleStartedAt === "string"
+    typeof account.cycleStartedAt === "string" &&
+    (account.lastDecision === undefined ||
+      account.lastDecision === null ||
+      isDecision(account.lastDecision))
   );
 }

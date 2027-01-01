@@ -4,7 +4,9 @@ import {
   aggregateCandles,
   countMissingCandles,
   getCandleBucketStart,
+  getVestMarketInterval,
   getMarketTimeframe,
+  parseVestKline,
 } from "./market-data.ts";
 
 const candle = (time, open, high, low, close, volume) => ({
@@ -49,5 +51,18 @@ test("supported intervals resolve and candle gaps are counted", () => {
       candle(300, 1, 1, 1, 1, 1),
     ], 60),
     3
+  );
+});
+
+test("Vest intervals map to exchange resolutions and klines use seconds", () => {
+  assert.equal(getVestMarketInterval(60), "1m");
+  assert.equal(getVestMarketInterval(604800), "1w");
+  assert.deepEqual(
+    parseVestKline([1798764180000, "10.5", "12", "9", "11", "4.25"]),
+    candle(1798764180, 10.5, 12, 9, 11, 4.25)
+  );
+  assert.equal(
+    parseVestKline([1798764180000, "10", "9", "8", "9", "1"]),
+    null
   );
 });

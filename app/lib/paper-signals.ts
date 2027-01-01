@@ -5,6 +5,38 @@ export type PaperSignalStrategy =
   | "ema-pullback"
   | "rsi-reversal";
 
+export const PAPER_SIGNAL_REWARD_RISK = 3;
+
+export const PAPER_STRATEGIES: Array<{
+  id: PaperSignalStrategy;
+  label: string;
+  setup: string;
+  entryRule: string;
+  exitRule: string;
+}> = [
+  {
+    id: "liquidity-retest",
+    label: "Liquidity sweep & retest",
+    setup: "A sweep reclaims a marked swing level, then retests the reclaim.",
+    entryRule: "Wait for the scanner's retest candidate and a candle close in its entry zone.",
+    exitRule: "Use the displayed invalidation as the stop and target at least 3R.",
+  },
+  {
+    id: "ema-pullback",
+    label: "EMA trend pullback",
+    setup: "The 20 EMA is aligned with the 50 EMA and price pulls back through the trend.",
+    entryRule: "Enter only after a completed candle closes back across the 20 EMA.",
+    exitRule: "Place the stop beyond the signal candle and target at least 3R.",
+  },
+  {
+    id: "rsi-reversal",
+    label: "RSI 30/70 reversal",
+    setup: "RSI exits an extreme and price confirms with a close in the reversal direction.",
+    entryRule: "Wait for RSI to reclaim 30 or fall back below 70 on a completed candle.",
+    exitRule: "Use the signal candle extreme for invalidation and target at least 3R.",
+  },
+];
+
 export type PaperSignal = {
   strategy: PaperSignalStrategy;
   direction: "LONG" | "SHORT";
@@ -66,10 +98,15 @@ function createSignal(
   const risk = direction === "LONG"
     ? candle.close - stopLoss
     : stopLoss - candle.close;
+  const reward = direction === "LONG"
+    ? targetPrice - candle.close
+    : candle.close - targetPrice;
 
   if (
     !Number.isFinite(risk) ||
     risk <= 0 ||
+    !Number.isFinite(reward) ||
+    reward <= 0 ||
     !Number.isFinite(targetPrice) ||
     targetPrice <= 0
   ) {
@@ -136,7 +173,7 @@ export function buildPaperSignals(
         "LONG",
         current,
         current.low,
-        current.close + risk
+        current.close + risk * PAPER_SIGNAL_REWARD_RISK
       );
       if (signal) signals.push(signal);
     } else if (
@@ -150,7 +187,7 @@ export function buildPaperSignals(
         "SHORT",
         current,
         current.high,
-        current.close - risk
+        current.close - risk * PAPER_SIGNAL_REWARD_RISK
       );
       if (signal) signals.push(signal);
     }
@@ -167,7 +204,8 @@ export function buildPaperSignals(
         "LONG",
         current,
         current.low,
-        current.close + (current.close - current.low)
+        current.close +
+          (current.close - current.low) * PAPER_SIGNAL_REWARD_RISK
       );
       if (signal) signals.push(signal);
     } else if (
@@ -180,7 +218,8 @@ export function buildPaperSignals(
         "SHORT",
         current,
         current.high,
-        current.close - (current.high - current.close)
+        current.close -
+          (current.high - current.close) * PAPER_SIGNAL_REWARD_RISK
       );
       if (signal) signals.push(signal);
     }
@@ -200,15 +239,48 @@ export function buildPaperSignals(
       continue;
     }
 
+    const risk = setup.direction === "LONG"
+      ? current.close - setup.stopLoss
+      : setup.stopLoss - current.close;
+    if (!Number.isFinite(risk) || risk <= 0) continue;
+
     const signal = createSignal(
       "liquidity-retest",
       setup.direction,
       current,
       setup.stopLoss,
-      setup.target1
+      current.close +
+        (setup.direction === "LONG" ? 1 : -1) *
+          risk *
+          PAPER_SIGNAL_REWARD_RISK
     );
     if (signal) signals.push(signal);
   }
 
   return signals;
+}
+
+export function enforceMinimumRewardRisk(
+  signals: PaperSignal[],
+  minimumRewardRisk: number
+): PaperSignal[] {
+  const requiredRewardRisk = Number.isFinite(minimumRewardRisk)
+    ? Math.max(PAPER_SIGNAL_REWARD_RISK, minimumRewardRisk)
+    : PAPER_SIGNAL_REWARD_RISK;
+
+  return signals.map((signal) => {
+    const risk = Math.abs(signal.referencePrice - signal.stopLoss);
+    if (!Number.isFinite(risk) || risk <= 0) return signal;
+
+    const existingReward = signal.direction === "LONG"
+      ? signal.targetPrice - signal.referencePrice
+      : signal.referencePrice - signal.targetPrice;
+    const rewardRisk = existingReward > 0 ? existingReward / risk : 0;
+    const selectedRewardRisk = Math.max(requiredRewardRisk, rewardRisk);
+    return {
+      ...signal,
+      targetPrice: signal.referencePrice +
+        (signal.direction === "LONG" ? 1 : -1) * risk * selectedRewardRisk,
+    };
+  });
 }

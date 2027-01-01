@@ -15,9 +15,9 @@ import {
 } from "lightweight-charts";
 import AdvisorVoiceControl from "./AdvisorVoiceControl";
 import {
-  getCandleBucketStart,
-  MARKET_PRODUCTS,
+  getVestMarketInterval,
   MARKET_TIMEFRAMES,
+  parseVestKline,
   type Candle,
   type MarketTimeframeSeconds,
 } from "../lib/market-data";
@@ -101,9 +101,9 @@ export type MarketSnapshot = {
 };
 
 type Props = {
+  provider: "vest" | "coinbase" | "alpaca";
   market: string;
   timeframe: MarketTimeframeSeconds;
-  onMarketChange: (market: string) => void;
   onTimeframeChange: (timeframe: MarketTimeframeSeconds) => void;
   setups: Setup[];
   onMarketUpdate: (snapshot: MarketSnapshot) => void;
@@ -285,9 +285,9 @@ function getSetupMeasurement(setup: Setup) {
 }
 
 export default function MarketChart({
+  provider,
   market,
   timeframe,
-  onMarketChange,
   onTimeframeChange,
   setups,
   onMarketUpdate,
@@ -536,6 +536,8 @@ export default function MarketChart({
     let lastSummarySentAt = 0;
     let reconnectTimeout: number | null = null;
     let socket: WebSocket | null = null;
+    let liveStream: EventSource | null = null;
+    let pendingCandle: Candle | null = null;
     let priceLines: Array<{ applyOptions: (options: object) => void; }> = [];
     let renderedAnnotations: ChartLevelAnnotation[] = [];
 
@@ -550,7 +552,6 @@ export default function MarketChart({
 
       const allSetups = setupsRef.current;
       const localKeyLevels = keyLevelsRef.current;
-      const editablePlans = positionPlansRef.current;
       const markers = allSetups.flatMap(setup => {
         const result = [];
 
@@ -618,26 +619,6 @@ export default function MarketChart({
 
       for (const setup of allSetups) {
         const direction = setup.direction === "LONG" ? "LONG" : "SHORT";
-        if (visibleOverlays.fvg && setup.fvg) {
-          addAnnotation({
-            id: `${direction}-fvg-low`,
-            label: `${direction} FVG low`,
-            plotTitle: `${direction === "LONG" ? "L" : "S"} FVG low`,
-            price: setup.fvg.low,
-            color: "#e6b85c",
-            lineWidth: 1,
-            lineStyle: 2,
-          });
-          addAnnotation({
-            id: `${direction}-fvg-high`,
-            label: `${direction} FVG high`,
-            plotTitle: `${direction === "LONG" ? "L" : "S"} FVG high`,
-            price: setup.fvg.high,
-            color: "#e6b85c",
-            lineWidth: 1,
-            lineStyle: 2,
-          });
-        }
         if (visibleOverlays.liquidity && setup.liquidityLevel !== undefined) {
           addAnnotation({
             id: `${direction}-liquidity`,
@@ -658,53 +639,6 @@ export default function MarketChart({
             color: "#5da9e9",
             lineWidth: 1,
             lineStyle: 3,
-          });
-        }
-        if (visibleOverlays.keyLevels) {
-          const directionColor = direction === "LONG" ? "#35c99a" : "#ef6b78";
-          const planLevels = [
-            ["ENTRY LOW", setup.entryZone?.low, directionColor, 1, 2],
-            ["ENTRY HIGH", setup.entryZone?.high, directionColor, 1, 2],
-            ["STOP LOSS", setup.stopLoss, "#ef6b78", 2, 0],
-            ["TARGET 1", setup.target1, "#78e5d8", 1, 3],
-            ["TARGET 2", setup.target2, "#78e5d8", 1, 2],
-          ] as const;
-          for (const [label, price, color, lineWidth, lineStyle] of planLevels) {
-            if (price == null) continue;
-            addAnnotation({
-              id: `${direction}-${label.toLowerCase().replaceAll(" ", "-")}`,
-              label: `${direction} ${label}`,
-              plotTitle: `${direction === "LONG" ? "L" : "S"} ${label}`,
-              price,
-              color,
-              lineWidth,
-              lineStyle,
-            });
-          }
-        }
-      }
-
-      for (const direction of ["LONG", "SHORT"] as const) {
-        const plan = editablePlans[direction];
-        if (plan.entry === null || plan.stopLoss === null) continue;
-        const color = direction === "LONG" ? "#35c99a" : "#ef6b78";
-        const levels = [
-          ["ENTRY", plan.entry, 2, 0],
-          ["STOP", plan.stopLoss, 1, 2],
-          ["TP1", plan.targets[0], 1, 0],
-          ["TP2", plan.targets[1], 1, 2],
-          ["TP3", plan.targets[2], 1, 3],
-        ] as const;
-        for (const [label, price, lineWidth, lineStyle] of levels) {
-          if (price === null) continue;
-          addAnnotation({
-            id: `${direction.toLowerCase()}-plan-${label.toLowerCase()}`,
-            label: `${direction} PLAN ${label}`,
-            plotTitle: `${direction === "LONG" ? "L" : "S"} ${label}`,
-            price,
-            color,
-            lineWidth,
-            lineStyle,
           });
         }
       }
@@ -832,6 +766,7 @@ export default function MarketChart({
     }
 
     function publishMarketSnapshot(feed: MarketSnapshot["feed"]) {
+      if (provider !== "vest") return;
       const latest = candles[candles.length - 1];
       if (!latest) return;
 
@@ -853,44 +788,18 @@ export default function MarketChart({
       });
     }
 
-    function updateFromTicker(message: {
-      price?: string;
-      time?: string;
-      last_size?: string;
-    }) {
-      const price = Number(message.price);
-      const tradeTime = message.time ? Date.parse(message.time) / 1000 : NaN;
+    function updateFromCandle(updated: Candle) {
       const latest = candles[candles.length - 1];
 
-      if (!latest || !Number.isFinite(price) || price <= 0 || !Number.isFinite(tradeTime)) {
+      if (!latest) {
+        pendingCandle = updated;
         return;
       }
 
-      const barTime = getCandleBucketStart(tradeTime, timeframe);
-      if (barTime < latest.time) return;
-
-      const size = Number(message.last_size);
-      const volumeDelta = Number.isFinite(size) && size > 0 ? size : 0;
-      let updated: Candle;
-
-      if (barTime === latest.time) {
-        updated = {
-          ...latest,
-          high: Math.max(latest.high, price),
-          low: Math.min(latest.low, price),
-          close: price,
-          volume: latest.volume + volumeDelta,
-        };
+      if (updated.time < latest.time) return;
+      if (updated.time === latest.time) {
         candles[candles.length - 1] = updated;
       } else {
-        updated = {
-          time: barTime,
-          open: price,
-          high: price,
-          low: price,
-          close: price,
-          volume: volumeDelta,
-        };
         candles.push(updated);
       }
 
@@ -911,13 +820,51 @@ export default function MarketChart({
       });
 
       lastLiveUpdateAt = Date.now();
-      setLastPrice(price);
+      setLastPrice(updated.close);
       setLastUpdated(new Date().toLocaleTimeString());
       updateLiveIndicators();
       if (lastLiveUpdateAt - lastSummarySentAt >= 1500) {
         lastSummarySentAt = lastLiveUpdateAt;
         publishMarketSnapshot("live");
       }
+    }
+
+    function updateFromLiveTrade(
+      time: number,
+      price: number,
+      volume: number
+    ) {
+      if (
+        !Number.isSafeInteger(time) ||
+        !Number.isFinite(price) ||
+        price <= 0 ||
+        !Number.isFinite(volume) ||
+        volume < 0
+      ) return;
+
+      const bucket = Math.floor(time / timeframe) * timeframe;
+      const latest = pendingCandle ?? candles.at(-1);
+      if (latest && bucket < latest.time) return;
+      if (!latest || bucket > latest.time) {
+        updateFromCandle({
+          time: bucket,
+          open: price,
+          high: price,
+          low: price,
+          close: price,
+          volume,
+        });
+        return;
+      }
+
+      updateFromCandle({
+        time: bucket,
+        open: latest.open,
+        high: Math.max(latest.high, price),
+        low: Math.min(latest.low, price),
+        close: price,
+        volume: latest.volume + volume,
+      });
     }
 
     function scheduleReconnect() {
@@ -931,14 +878,130 @@ export default function MarketChart({
       }, delay);
     }
 
-    function connectLiveFeed() {
+    function connectCoinbaseFeed() {
       if (!active) return;
-
-      setStatus("Connecting to Coinbase live feed");
+      setStatus(`Connecting to Coinbase ${market} live feed`);
 
       let connection: WebSocket;
       try {
         connection = new WebSocket("wss://ws-feed.exchange.coinbase.com");
+      } catch (error) {
+        setStatus(error instanceof Error ? error.message : "Coinbase live feed unavailable");
+        scheduleReconnect();
+        return;
+      }
+
+      socket = connection;
+      connection.onopen = () => {
+        if (!active) return;
+        reconnectAttempts = 0;
+        connection.send(JSON.stringify({
+          type: "subscribe",
+          product_ids: [market],
+          channels: ["ticker"],
+        }));
+        setStatus(`Connected · subscribing to Coinbase ${market}`);
+      };
+      connection.onmessage = (event) => {
+        if (!active) return;
+        let frame: unknown;
+        try {
+          frame = JSON.parse(String(event.data));
+        } catch {
+          console.warn("Ignoring malformed Coinbase ticker frame.");
+          return;
+        }
+        if (!frame || typeof frame !== "object" || Array.isArray(frame)) return;
+        const ticker = frame as Record<string, unknown>;
+        if (ticker.type !== "ticker" || ticker.product_id !== market) return;
+        const timestamp = typeof ticker.time === "string"
+          ? Math.floor(Date.parse(ticker.time) / 1000)
+          : NaN;
+        const price = Number(ticker.price);
+        const rawSize = Number(ticker.last_size);
+        const size = Number.isFinite(rawSize) && rawSize > 0 ? rawSize : 0;
+        if (!Number.isSafeInteger(timestamp) || !Number.isFinite(price) || price <= 0) return;
+
+        liveConnected = true;
+        setStatus(`Live · Coinbase ${market} ticker`);
+        updateFromLiveTrade(timestamp, price, size);
+      };
+      connection.onerror = () => {
+        if (active) setStatus("Coinbase live feed error · reconnecting");
+      };
+      connection.onclose = () => {
+        liveConnected = false;
+        if (!active) return;
+        setStatus("Coinbase live feed disconnected · reconnecting");
+        scheduleReconnect();
+      };
+    }
+
+    function connectAlpacaFeed() {
+      if (!active) return;
+      setStatus(`Connecting to Alpaca IEX ${market} live feed`);
+
+      try {
+        liveStream = new EventSource(
+          `/api/market/alpaca-stream?symbol=${encodeURIComponent(market)}`
+        );
+      } catch (error) {
+        setStatus(error instanceof Error ? error.message : "Alpaca live feed unavailable");
+        return;
+      }
+
+      liveStream.onmessage = (event) => {
+        if (!active) return;
+        let frame: unknown;
+        try {
+          frame = JSON.parse(event.data);
+        } catch {
+          console.warn("Ignoring malformed Alpaca stock stream event.");
+          return;
+        }
+        if (!frame || typeof frame !== "object" || Array.isArray(frame)) return;
+        const message = frame as Record<string, unknown>;
+        if (message.kind === "status" && typeof message.message === "string") {
+          liveConnected = message.message.includes("live trades connected");
+          setStatus(message.message);
+        } else if (message.kind === "error" && typeof message.message === "string") {
+          liveConnected = false;
+          setStatus(message.message);
+        } else if (
+          message.kind === "trade" &&
+          message.symbol === market &&
+          typeof message.time === "string"
+        ) {
+          const timestamp = Math.floor(Date.parse(message.time) / 1000);
+          const price = Number(message.price);
+          const size = Number(message.size);
+          if (!Number.isSafeInteger(timestamp)) return;
+          liveConnected = true;
+          updateFromLiveTrade(timestamp, price, size);
+        }
+      };
+      liveStream.onerror = () => {
+        liveConnected = false;
+        if (active) setStatus("Alpaca IEX feed interrupted · reconnecting");
+      };
+    }
+
+    function connectLiveFeed() {
+      if (!active) return;
+      if (provider === "coinbase") {
+        connectCoinbaseFeed();
+        return;
+      }
+      if (provider === "alpaca") {
+        connectAlpacaFeed();
+        return;
+      }
+
+      setStatus("Connecting to Vest Markets live feed");
+
+      let connection: WebSocket;
+      try {
+        connection = new WebSocket("wss://ws.hz.vestmarkets.com/ws");
       } catch (error) {
         setStatus(error instanceof Error ? error.message : "Live feed unavailable");
         scheduleReconnect();
@@ -949,12 +1012,12 @@ export default function MarketChart({
       connection.onopen = () => {
         if (!active) return;
         reconnectAttempts = 0;
-        liveConnected = true;
-        setStatus("Live · Coinbase trade feed");
+        setStatus("Connected · subscribing to Vest Markets");
+        const channel = `${market}@kline_${getVestMarketInterval(timeframe)}`;
         connection.send(JSON.stringify({
-          type: "subscribe",
-          product_ids: [market],
-          channels: ["ticker"],
+          method: "SUBSCRIBE",
+          params: [channel],
+          id: Date.now(),
         }));
       };
 
@@ -963,18 +1026,44 @@ export default function MarketChart({
 
         try {
           const message = JSON.parse(String(event.data)) as {
-            type?: string;
-            product_id?: string;
-            price?: string;
-            time?: string;
-            last_size?: string;
+            channel?: string;
+            data?: { previous?: unknown; current?: unknown };
+            subscription_outcomes?: Array<{
+              requested?: string;
+              status?: string;
+              reason?: string;
+            }>;
           };
 
-          if (message.type === "ticker" && message.product_id === market) {
-            updateFromTicker(message);
+          const channel = `${market}@kline_${getVestMarketInterval(timeframe)}`;
+          const outcome = message.subscription_outcomes?.find(
+            item => item.requested === channel
+          );
+          if (outcome) {
+            liveConnected = outcome.status === "registered";
+            setStatus(liveConnected
+              ? "Live · Vest Markets kline feed"
+              : `Vest Markets subscription failed${outcome.reason ? ` · ${outcome.reason}` : ""}`);
           }
-        } catch {
-          setStatus("Received invalid live-feed data");
+
+          if (message.channel === channel && message.data?.current) {
+            for (const row of [message.data.previous, message.data.current]) {
+              const candle = parseVestKline(row);
+              if (!candle) {
+                if (row === message.data.current) {
+                  throw new Error("Vest Markets sent an invalid live candle.");
+                }
+                continue;
+              }
+              liveConnected = true;
+              setStatus("Live · Vest Markets kline feed");
+              updateFromCandle(candle);
+            }
+          }
+        } catch (error) {
+          setStatus(error instanceof Error
+            ? error.message
+            : "Received invalid live-feed data");
         }
       };
 
@@ -994,9 +1083,13 @@ export default function MarketChart({
       if (!active || candleLoadInProgress) return;
       candleLoadInProgress = true;
       try {
-        const requestStartedAt = Date.now();
+        const historyUrl = provider === "vest"
+          ? `/api/market/candles?product=${encodeURIComponent(market)}&granularity=${timeframe}`
+          : provider === "coinbase"
+            ? `/api/market/coinbase-candles?product=${encodeURIComponent(market)}&granularity=${timeframe}`
+            : `/api/market/alpaca-candles?symbol=${encodeURIComponent(market)}&granularity=${timeframe}`;
         const response = await fetch(
-          `/api/market/candles?product=${market}&granularity=${timeframe}`,
+          historyUrl,
           { cache: "no-store" }
         );
 
@@ -1030,11 +1123,7 @@ export default function MarketChart({
         const latestRest = valid[valid.length - 1];
         if (latestLive && latestLive.time > latestRest.time) {
           valid.push(latestLive);
-        } else if (
-          latestLive &&
-          latestLive.time === latestRest.time &&
-          lastLiveUpdateAt > requestStartedAt
-        ) {
+        } else if (latestLive && latestLive.time === latestRest.time) {
           valid[valid.length - 1] = {
             ...latestRest,
             high: Math.max(latestRest.high, latestLive.high),
@@ -1090,9 +1179,23 @@ export default function MarketChart({
 
         refreshOverlays();
 
+        if (pendingCandle) {
+          const candle = pendingCandle;
+          pendingCandle = null;
+          lastSummarySentAt = Date.now();
+          updateFromCandle(candle);
+        }
+
         setLastUpdated(new Date().toLocaleTimeString());
         publishMarketSnapshot(liveConnected ? "live" : "candle snapshot");
-        if (!liveConnected) setStatus("History loaded · connecting live feed");
+        if (!liveConnected) {
+          const providerName = provider === "vest"
+            ? "Vest Markets"
+            : provider === "coinbase"
+              ? "Coinbase"
+              : "Alpaca IEX";
+          setStatus(`History loaded · connecting ${providerName} live feed`);
+        }
         if (!initialFitDone) {
           chart.timeScale().fitContent();
           initialFitDone = true;
@@ -1107,10 +1210,9 @@ export default function MarketChart({
       }
     }
 
-    void loadCandles().finally(() => {
-      if (active) connectLiveFeed();
-    });
-    const interval = setInterval(loadCandles, 10000);
+    connectLiveFeed();
+    void loadCandles();
+    const interval = setInterval(loadCandles, 60000);
 
     const observer = new ResizeObserver(entries => {
       if (!active) return;
@@ -1132,6 +1234,7 @@ export default function MarketChart({
       clearInterval(interval);
       if (reconnectTimeout !== null) window.clearTimeout(reconnectTimeout);
       socket?.close();
+      liveStream?.close();
       refreshOverlaysRef.current = null;
       chart.timeScale().unsubscribeVisibleLogicalRangeChange(visibleRangeChanged);
       chartRef.current = null;
@@ -1139,7 +1242,7 @@ export default function MarketChart({
       observer.disconnect();
       chart.remove();
     };
-  }, [market, timeframe]);
+  }, [market, provider, timeframe]);
 
   async function toggleFullscreen() {
     const section = sectionRef.current;
@@ -1347,8 +1450,8 @@ export default function MarketChart({
     const targetY = series.priceToCoordinate(target);
     if (entryY === null || stopY === null || targetY === null) return [];
 
-    const x = Math.max(12, plotSize.width - 208 - index * 6);
-    const width = 78;
+    const width = Math.min(132, Math.max(74, plotSize.width - 24));
+    const x = Math.max(12, plotSize.width - width - 12 - index * 8);
     const riskTop = Math.min(entryY, stopY);
     const rewardTop = Math.min(entryY, targetY);
     const riskHeight = Math.max(1, Math.abs(stopY - entryY));
@@ -1456,12 +1559,6 @@ export default function MarketChart({
             disabled={voiceBusy}
             onSend={onVoiceMessage}
           />
-          <label className="market-chart-select">
-            Market
-            <select value={market} onChange={e => onMarketChange(e.target.value)}>
-              {MARKET_PRODUCTS.map(item => <option key={item} value={item}>{item}</option>)}
-            </select>
-          </label>
           <button
             type="button"
             className="chart-action"
@@ -1655,7 +1752,7 @@ export default function MarketChart({
       <div className="indicator-guide">
         EMA lines track trend. RSI and ATR are readouts below, not extra price lines.
         Automated levels show names and exact prices in the chart key; your drawings label themselves.
-        Candles and the scanner refresh every 10 seconds; live prices update between checks.
+        Live prices update from the selected provider; candle history refreshes every 60 seconds.
       </div>
 
       <div className="setup-measurements" aria-live="polite">
@@ -1757,7 +1854,7 @@ export default function MarketChart({
 
       <div className="market-chart-footer">
         <span>
-          Source: Coinbase Exchange · live feed + OHLCV history · {historyStatus}
+          Source: Vest Markets · live kline feed + OHLCV history · {historyStatus}
         </span>
         <span>Updated: {lastUpdated || "Waiting"}</span>
       </div>
@@ -1771,8 +1868,6 @@ export default function MarketChart({
         .market-chart-label { color:#7e91ad; font-size:10px; letter-spacing:1.5px; font-weight:800; }
         .market-chart-price { color:#edf3ff; font-size:25px; font-weight:750; margin-top:7px; }
         .market-chart-status { color:#8ca2ba; font-size:10px; margin-top:4px; }
-        .market-chart-select { display:flex; flex-direction:column; gap:5px; color:#91a4bd; font-size:10px; }
-        .market-chart-select select { background:#09121f; color:#edf3ff; border:1px solid #2a4057; padding:9px; border-radius:7px; }
         .market-chart-timeframes { display:flex; gap:6px; margin:15px 0 8px; flex-wrap:wrap; }
         .market-chart-timeframes button { border:1px solid #26394d; background:#101c2b; color:#91a4bd; padding:7px 11px; border-radius:6px; cursor:pointer; font-size:11px; }
         .market-chart-timeframes button.selected { background:#17413f; color:#78e5d8; border-color:#327c78; }
@@ -1805,7 +1900,7 @@ export default function MarketChart({
         .chart-focus-mode .market-chart-info,.chart-focus-mode .market-chart-actions { border:1px solid rgba(51,72,93,.9); border-radius:7px; background:rgba(9,18,31,.88); padding:7px 9px; }
         .chart-focus-mode .market-chart-price { margin:0; font-size:14px; }
         .chart-focus-mode .market-chart-label { display:block; font-size:8px; letter-spacing:.5px; }
-        .chart-focus-mode .market-chart-status,.chart-focus-mode .market-chart-select { display:none; }
+        .chart-focus-mode .market-chart-status { display:none; }
         .chart-focus-mode .market-chart-actions { align-items:center; gap:5px; }
         .chart-focus-mode .paper-chart-summary,.chart-focus-mode .setup-measurements,.chart-focus-mode .position-planner,.chart-focus-mode .indicator-guide,.chart-focus-mode .market-chart-intelligence,.chart-focus-mode .market-chart-timeframes,.chart-focus-mode .chart-tools,.chart-focus-mode .market-chart-line-key,.chart-focus-mode .market-chart-footer { display:none; }
         .chart-focus-mode .market-chart-plot { flex:1 1 0; width:100%; height:100%; min-height:0; }
