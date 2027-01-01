@@ -4,6 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import MarketChart, { type MarketSnapshot } from "./components/MarketChart";
 import LiveMarketCoach from "./components/LiveMarketCoach";
+import MarketFlowPanel from "./components/MarketFlowPanel";
 import PaperTradingDesk from "./components/PaperTradingDesk";
 import TradingLab, { type StrategyId } from "./components/TradingLab";
 import EvaluationStrategyPanel from "./components/EvaluationStrategyPanel";
@@ -1285,6 +1286,8 @@ export default function Home() {
             </div>
           </div>
         </section>
+
+        <MarketFlowPanel />
 
         <TradingLab
           market={selectedMarket}

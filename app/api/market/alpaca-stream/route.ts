@@ -7,10 +7,14 @@ export const runtime = "nodejs";
 const ALPACA_STREAM_URL = "wss://stream.data.alpaca.markets/v2/iex";
 
 export async function GET(request: Request) {
-  const symbol = new URL(request.url).searchParams.get("symbol") || "AAPL";
-  if (!isAlpacaStockSymbol(symbol)) {
+  const searchParams = new URL(request.url).searchParams;
+  const symbolsParam = searchParams.get("symbols");
+  const symbols = symbolsParam === null
+    ? [searchParams.get("symbol") || "AAPL"]
+    : [...new Set(symbolsParam.split(",").map((symbol) => symbol.trim()).filter(Boolean))];
+  if (symbols.length === 0 || !symbols.every(isAlpacaStockSymbol)) {
     return NextResponse.json(
-      { error: "Unsupported Alpaca stock symbol." },
+      { error: "One or more Alpaca stock symbols are unsupported." },
       { status: 400 }
     );
   }
@@ -98,7 +102,7 @@ export async function GET(request: Request) {
             if (message.T === "success" && message.msg === "authenticated") {
               socket?.send(JSON.stringify({
                 action: "subscribe",
-                trades: [symbol],
+                trades: symbols,
               }));
             } else if (message.T === "subscription") {
               send({ kind: "status", message: "Alpaca IEX live trades connected" });
@@ -107,14 +111,15 @@ export async function GET(request: Request) {
               closeStream();
             } else if (
               message.T === "t" &&
-              message.S === symbol &&
+              typeof message.S === "string" &&
+              symbols.some((symbol) => symbol === message.S) &&
               typeof message.t === "string" &&
               typeof message.p === "number" &&
               typeof message.s === "number"
             ) {
               send({
                 kind: "trade",
-                symbol,
+                symbol: message.S,
                 time: message.t,
                 price: message.p,
                 size: message.s,
